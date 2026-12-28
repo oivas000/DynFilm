@@ -173,6 +173,7 @@ mod onnx_impl {
         input_size: u32,
         sigmoid: bool,
         normalize_minmax: bool,
+        invert_output: bool,
         session: Session,
     }
 
@@ -182,6 +183,7 @@ mod onnx_impl {
             path: &Path,
             sigmoid: bool,
             normalize_minmax: bool,
+            invert_output: bool,
         ) -> Result<Self> {
             let session = build_session(path)?;
             Ok(Self {
@@ -189,6 +191,7 @@ mod onnx_impl {
                 input_size: spec.input_size,
                 sigmoid,
                 normalize_minmax,
+                invert_output,
                 session,
             })
         }
@@ -250,6 +253,12 @@ mod onnx_impl {
             } else {
                 for v in &mut vals {
                     *v = v.clamp(0.0, 1.0);
+                }
+            }
+
+            if self.invert_output {
+                for v in &mut vals {
+                    *v = 1.0 - *v;
                 }
             }
 
@@ -342,12 +351,18 @@ mod onnx_impl {
 fn build_onnx_matting(spec: &ModelSpec, path: &Path) -> Result<Box<dyn MattingModel>> {
     // BiRefNet/BEN2/RMBG output logits or probabilities; sigmoid handles raw logits cleanly
     // when values lie outside [0, 1].
-    Ok(Box::new(onnx_impl::OnnxGrayRunner::open(spec, path, true, true)?))
+    Ok(Box::new(onnx_impl::OnnxGrayRunner::open(
+        spec, path, true, true, false,
+    )?))
 }
 
 #[cfg(feature = "onnx")]
 fn build_onnx_depth(spec: &ModelSpec, path: &Path) -> Result<Box<dyn DepthModel>> {
-    Ok(Box::new(onnx_impl::OnnxGrayRunner::open(spec, path, false, true)?))
+    // Depth Anything V2 / DA3 output disparity (near = high); invert so 0.0 = near, 1.0 = far.
+    let invert = spec.id.starts_with("depth-anything");
+    Ok(Box::new(onnx_impl::OnnxGrayRunner::open(
+        spec, path, false, true, invert,
+    )?))
 }
 
 #[cfg(feature = "onnx")]

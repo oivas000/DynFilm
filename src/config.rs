@@ -51,7 +51,7 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         download_url: Some(
             "https://huggingface.co/onnx-community/BiRefNet-ONNX/resolve/main/onnx/model.onnx",
         ),
-        sha256: None,
+        sha256: Some("58f621f00f5d756097615970a88a791584600dcf7c45b18a0a6267535a1ebd3c"),
         recommended: true,
     },
     ModelSpec {
@@ -86,7 +86,7 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         download_url: Some(
             "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx",
         ),
-        sha256: None,
+        sha256: Some("afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"),
         recommended: true,
     },
     ModelSpec {
@@ -112,15 +112,28 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         recommended: false,
     },
     ModelSpec {
+        id: "siglip2-base-384",
+        slot: ModelSlot::Scene,
+        filename: "siglip2-base-384-vision-int8.onnx",
+        license: "Apache 2.0",
+        input_size: 384,
+        description: "SigLIP 2 Base 384 INT8 vision encoder for --auto-scene matching",
+        download_url: Some(
+            "https://huggingface.co/onnx-community/siglip2-base-patch16-384-ONNX/resolve/main/onnx/vision_model_int8.onnx",
+        ),
+        sha256: Some("ef04b4da38291ee770a401b6b86786393490b2aeda799c2a979afeb92ee7a6e9"),
+        recommended: true,
+    },
+    ModelSpec {
         id: "siglip2-naflex",
         slot: ModelSlot::Scene,
         filename: "siglip2-naflex.onnx",
         license: "Apache 2.0",
         input_size: 384,
-        description: "SigLIP 2 image encoder for --auto-scene recipe matching",
+        description: "SigLIP 2 NaFlex image encoder alternative for --auto-scene matching",
         download_url: None,
         sha256: None,
-        recommended: true,
+        recommended: false,
     },
     ModelSpec {
         id: "mobileclip2-int8",
