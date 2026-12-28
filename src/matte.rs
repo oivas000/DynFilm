@@ -35,6 +35,32 @@ impl GrayMap {
         cnt as f32 / self.data.len() as f32
     }
 
+    /// Bilinearly samples this map at normalized image coordinates `(u, v)` in `[0.0, 1.0]`.
+    #[inline]
+    pub fn sample_bilinear(&self, u: f32, v: f32) -> f32 {
+        let w = self.width;
+        let h = self.height;
+        if w == 0 || h == 0 || self.data.is_empty() {
+            return 0.0;
+        }
+        let fx = u.clamp(0.0, 1.0) * (w - 1) as f32;
+        let fy = v.clamp(0.0, 1.0) * (h - 1) as f32;
+        let x0 = fx.floor() as u32;
+        let y0 = fy.floor() as u32;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let wx = fx - x0 as f32;
+        let wy = fy - y0 as f32;
+        let wu = w as usize;
+        let v00 = self.data[y0 as usize * wu + x0 as usize];
+        let v10 = self.data[y0 as usize * wu + x1 as usize];
+        let v01 = self.data[y1 as usize * wu + x0 as usize];
+        let v11 = self.data[y1 as usize * wu + x1 as usize];
+        let top = v00 * (1.0 - wx) + v10 * wx;
+        let bot = v01 * (1.0 - wx) + v11 * wx;
+        top * (1.0 - wy) + bot * wy
+    }
+
     pub fn resize_bilinear(&self, dst_w: u32, dst_h: u32) -> GrayMap {
         if self.width == dst_w && self.height == dst_h {
             return self.clone();

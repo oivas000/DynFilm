@@ -84,6 +84,10 @@ const SCENE_NEEDS: &[&str] = &[
     "clouds",
     "water",
     "foliage",
+    "greenery",
+    "trees",
+    "plants",
+    "grass",
     "mountain",
     "sand",
     "ground",
@@ -148,8 +152,9 @@ pub fn needs_face_parse(needed: &BTreeSet<String>) -> bool {
     needed.iter().any(|k| FACE_NEEDS.contains(&k.as_str()))
 }
 
-/// Builds all needed region masks at full resolution using ONNX parsers (cached when possible)
-/// with deterministic pure-Rust fallbacks for missing models or derived regions (`night_sky`, `teeth`, etc.).
+/// Builds all needed region masks at a compact working resolution (`<= 1024 px` long edge)
+/// using ONNX parsers (cached when possible) with deterministic pure-Rust fallbacks.
+/// Sampling masks bilinearly during compositing avoids allocating dozens of full-res float32 buffers.
 #[allow(clippy::too_many_arguments)]
 pub fn build_region_masks(
     src_rgb: &RgbImage,
@@ -161,7 +166,11 @@ pub fn build_region_masks(
     scene_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
     face_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
 ) -> Result<BTreeMap<String, GrayMap>> {
-    let (w, h) = src_rgb.dimensions();
+    // Work at compact resolution (<= 1024 px long edge) to prevent multi-GB RAM spikes on 24-50 MP photos.
+    let work_rgb = crate::analyze::downscale_rgb(src_rgb, 1024);
+    let (w, h) = work_rgb.dimensions();
+    let work_matte = matte.map(|m| m.resize_bilinear(w, h));
+    let work_depth = depth.map(|d| d.resize_bilinear(w, h));
     let mut raw: BTreeMap<String, GrayMap> = BTreeMap::new();
 
     // 1. Scene parsing (ADE20K SegFormer)
@@ -169,12 +178,18 @@ pub fn build_region_masks(
         && let Some(parser_arc) = scene_parser
     {
         let model_id = parser_arc.lock().unwrap().id().to_string();
+        let wants_foliage = needed.contains("foliage")
+            || needed.contains("greenery")
+            || needed.contains("trees")
+            || needed.contains("plants")
+            || needed.contains("grass");
         let active_groups: Vec<(&str, &[usize])> = ADE_GROUPS
             .iter()
             .copied()
             .filter(|(k, _)| {
                 needed.contains(*k)
                     || (*k == "sky" && (needed.contains("night_sky") || needed.contains("clouds")))
+                    || (*k == "foliage" && wants_foliage)
             })
             .collect();
         let mut missing = Vec::new();
@@ -187,8 +202,8 @@ pub fn build_region_masks(
             }
         }
         if !missing.is_empty() {
-            let work = crate::analyze::downscale_rgb(src_rgb, 640);
-            let predicted = parser_arc.lock().unwrap().predict_groups(&work, &missing)?;
+            let seg_input = crate::analyze::downscale_rgb(&work_rgb, 640);
+            let predicted = parser_arc.lock().unwrap().predict_groups(&seg_input, &missing)?;
             for (k, map) in predicted {
                 let cache_kind = format!("seg_{k}");
                 let _ = cache.save_map(src_hash, &cache_kind, &model_id, map.width, map.height, &map.data);
@@ -202,7 +217,7 @@ pub fn build_region_masks(
         && let Some(parser_arc) = face_parser
     {
         let model_id = parser_arc.lock().unwrap().id().to_string();
-        let cache_key_suffix = if matte.is_some() {
+        let cache_key_suffix = if work_matte.is_some() {
             format!("{model_id}_crop")
         } else {
             model_id.clone()
@@ -217,41 +232,52 @@ pub fn build_region_masks(
             }
         }
         if !missing.is_empty() {
-            let (x0, y0, cw, ch) = compute_head_crop_box(w, h, matte);
+            // Crop from full-res source for maximum teeth/eye sharpness, then project onto work grid.
+            let (orig_w, orig_h) = src_rgb.dimensions();
+            let (x0, y0, cw, ch) = compute_head_crop_box(orig_w, orig_h, matte);
             let crop_rgb = image::imageops::crop_imm(src_rgb, x0, y0, cw, ch).to_image();
             let predicted = parser_arc.lock().unwrap().predict_groups(&crop_rgb, &missing)?;
+            let sx = w as f32 / orig_w.max(1) as f32;
+            let sy = h as f32 / orig_h.max(1) as f32;
+            let dx0 = (x0 as f32 * sx).floor() as u32;
+            let dy0 = (y0 as f32 * sy).floor() as u32;
+            let dcw = ((cw as f32 * sx).round() as u32).max(1).min(w.saturating_sub(dx0));
+            let dch = ((ch as f32 * sy).round() as u32).max(1).min(h.saturating_sub(dy0));
             for (k, crop_map) in predicted {
-                let mut full = vec![0.0f32; w as usize * h as usize];
-                let resized = crop_map.resize_bilinear(cw, ch);
-                for cy in 0..ch {
-                    let dy = (y0 + cy) as usize;
-                    for cx in 0..cw {
-                        let dx = (x0 + cx) as usize;
-                        full[dy * w as usize + dx] = resized.data[cy as usize * cw as usize + cx as usize];
+                let mut proj = vec![0.0f32; w as usize * h as usize];
+                let resized = crop_map.resize_bilinear(dcw, dch);
+                for cy in 0..dch {
+                    let dy = (dy0 + cy) as usize;
+                    for cx in 0..dcw {
+                        let dx = (dx0 + cx) as usize;
+                        proj[dy * w as usize + dx] = resized.data[cy as usize * dcw as usize + cx as usize];
                     }
                 }
-                let save_w = w.min(512);
-                let save_h = ((h as f32 * save_w as f32 / w as f32).round() as u32).max(1);
-                let full_map = GrayMap::new(w, h, full);
-                let compact = full_map.resize_bilinear(save_w, save_h);
+                let proj_map = GrayMap::new(w, h, proj);
                 let cache_kind = format!("face_{k}");
                 let _ = cache.save_map(
                     src_hash,
                     &cache_kind,
                     &cache_key_suffix,
-                    compact.width,
-                    compact.height,
-                    &compact.data,
+                    proj_map.width,
+                    proj_map.height,
+                    &proj_map.data,
                 );
-                raw.insert(k, full_map);
+                raw.insert(k, proj_map);
             }
         }
     }
 
-    // 3. Assemble requested masks (combining ONNX probs + deterministic math masks)
+    // 3. Assemble requested masks at compact working resolution (drop `raw` right after)
     let mut out: BTreeMap<String, GrayMap> = BTreeMap::new();
     for key in needed {
-        if let Some(m) = resolve_single_mask(key, src_rgb, matte, depth, &raw) {
+        if let Some(m) = resolve_single_mask(
+            key,
+            &work_rgb,
+            work_matte.as_ref(),
+            work_depth.as_ref(),
+            &raw,
+        ) {
             out.insert(key.clone(), m);
         }
     }
@@ -357,7 +383,7 @@ fn resolve_single_mask(
             }
             Some(GrayMap::new(w, h, data))
         }
-        "foliage" => raw
+        "foliage" | "greenery" | "trees" | "plants" | "grass" => raw
             .get("foliage")
             .cloned()
             .or_else(|| Some(heuristic_foliage_mask(src_rgb))),
@@ -579,6 +605,8 @@ pub fn apply_region_adjustments(
         let Some(base_mask) = masks.get(key) else {
             continue;
         };
+        // Combine and feather at the compact mask resolution (~1 MP) instead of full 33 MP.
+        let (mw, mh) = (base_mask.width as usize, base_mask.height as usize);
         let mut eff = base_mask.data.clone();
         if let Some(ref inter_key) = rule.intersect
             && let Some(inter_m) = masks.get(inter_key)
@@ -595,10 +623,11 @@ pub fn apply_region_adjustments(
             }
         }
         if rule.feather > 0.5 {
-            eff = box_blur_f32(&eff, w, h, rule.feather.round() as usize);
+            eff = box_blur_f32(&eff, mw, mh, rule.feather.round() as usize);
         }
-        let active_px = eff.iter().filter(|&&v| v > 0.1).count();
-        let coverage = active_px as f32 / eff.len().max(1) as f32 * 100.0;
+        let eff_map = GrayMap::new(base_mask.width, base_mask.height, eff);
+        let active_px = eff_map.data.iter().filter(|&&v| v > 0.1).count();
+        let coverage = active_px as f32 / eff_map.data.len().max(1) as f32 * 100.0;
         report.push((key.clone(), coverage));
         if active_px == 0 {
             continue;
@@ -623,8 +652,13 @@ pub fn apply_region_adjustments(
         let b_gain = (1.0 - temp_norm * 0.18).clamp(0.72, 1.32);
         let g_gain = (1.0 - (rule.tint_shift / 120.0)).clamp(0.78, 1.25);
 
+        let inv_w = if w > 1 { 1.0 / (w - 1) as f32 } else { 0.0 };
+        let inv_h = if h > 1 { 1.0 / (h - 1) as f32 } else { 0.0 };
+
         for i in 0..img.data.len() {
-            let alpha = (eff[i] * rule.strength).clamp(0.0, 1.0);
+            let u = (i % w) as f32 * inv_w;
+            let v = (i / w) as f32 * inv_h;
+            let alpha = (eff_map.sample_bilinear(u, v) * rule.strength).clamp(0.0, 1.0);
             if alpha < 1e-4 {
                 continue;
             }

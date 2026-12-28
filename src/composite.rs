@@ -157,11 +157,19 @@ pub fn composite_subject_over_bg(
     let r_gain_full = (1.0 + temp_norm * 0.14).clamp(0.75, 1.30);
     let b_gain_full = (1.0 - temp_norm * 0.16).clamp(0.75, 1.30);
 
+    let w = fg.width as usize;
+    let inv_w = if fg.width > 1 { 1.0 / (fg.width - 1) as f32 } else { 0.0 };
+    let inv_h = if fg.height > 1 { 1.0 / (fg.height - 1) as f32 } else { 0.0 };
+
     let mut out = vec![[0.0f32; 3]; n];
     for i in 0..n {
-        let alpha = matte.data[i].clamp(0.0, 1.0);
+        let u = (i % w) as f32 * inv_w;
+        let v = (i / w) as f32 * inv_h;
+        let alpha = matte.sample_bilinear(u, v).clamp(0.0, 1.0);
         // Depth convention: 0.0 = near, 1.0 = far
-        let d = depth.map(|dm| dm.data[i].clamp(0.0, 1.0)).unwrap_or(1.0);
+        let d = depth
+            .map(|dm| dm.sample_bilinear(u, v).clamp(0.0, 1.0))
+            .unwrap_or(1.0);
 
         let bg_px = match (bg_mid, bg_far) {
             (Some(mid), Some(far)) => {

@@ -25,7 +25,6 @@ use dynfilm::regions::{
 };
 use dynfilm::solver::{DepthStats, MatteStats, ResolvedPlan, solve};
 use image::RgbImage;
-use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -358,9 +357,12 @@ fn cmd_apply(
     if is_batch {
         let out_dir = output.context("batch mode requires -o <output_dir>")?;
         fs::create_dir_all(out_dir)?;
-        let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        files.par_iter().for_each(|src| {
-            let res = process_single(
+        // Process photos sequentially in batch mode: ONNX Runtime, lightcraft-cli, and
+        // photocraft-cli already parallelize internally across all CPU cores, so running
+        // multiple 24-33 MP photos concurrently only multiplies RAM into OOM kills.
+        let mut errs = Vec::new();
+        for src in &files {
+            if let Err(err) = process_single(
                 src,
                 out_dir,
                 true,
@@ -377,15 +379,10 @@ fn cmd_apply(
                 debug,
                 no_blur,
                 quality,
-            );
-            if let Err(err) = res {
-                errors
-                    .lock()
-                    .unwrap()
-                    .push(format!("{}: {err:#}", src.display()));
+            ) {
+                errs.push(format!("{}: {err:#}", src.display()));
             }
-        });
-        let errs = errors.into_inner().unwrap();
+        }
         if !errs.is_empty() {
             for e in &errs {
                 eprintln!("[error] {e}");
@@ -470,42 +467,41 @@ fn process_single(
 
     let src_hash = sha256_file(src_path)?;
 
-    // Optional matting + caching
+    // Optional matting + caching (kept at compact working resolution <= 1024 px long edge!)
     let matte_map: Option<GrayMap> = if no_blur || matting.is_none() {
         None
     } else if let Some(m_arc) = matting {
         let model_id = m_arc.lock().unwrap().id().to_string();
         if let Some((w, h, data)) = cache.load_map(&src_hash, "matte", &model_id) {
-            Some(GrayMap::new(w, h, data).resize_bilinear(stats.width, stats.height))
+            Some(GrayMap::new(w, h, data))
         } else {
             let work = downscale_rgb(&rgb, 1024);
             let raw = m_arc.lock().unwrap().predict_matte(&work)?;
             let _ = cache.save_map(&src_hash, "matte", &model_id, raw.width, raw.height, &raw.data);
-            Some(raw.resize_bilinear(stats.width, stats.height))
+            Some(raw)
         }
     } else {
         None
     };
 
-    // Optional depth + caching
+    // Optional depth + caching (kept at compact working resolution <= 768 px long edge!)
     let depth_map: Option<GrayMap> = if no_blur || depth.is_none() || matte_map.is_none() {
         None
     } else if let Some(d_arc) = depth {
         let model_id = d_arc.lock().unwrap().id().to_string();
         if let Some((w, h, data)) = cache.load_map(&src_hash, "depth", &model_id) {
-            Some(GrayMap::new(w, h, data).resize_bilinear(stats.width, stats.height))
+            Some(GrayMap::new(w, h, data))
         } else {
             let work = downscale_rgb(&rgb, 768);
             let raw = d_arc.lock().unwrap().predict_depth(&work)?;
             let _ = cache.save_map(&src_hash, "depth", &model_id, raw.width, raw.height, &raw.data);
-            Some(raw.resize_bilinear(stats.width, stats.height))
+            Some(raw)
         }
     } else {
         None
     };
 
-    // Refine matte lightly via integral-image color Guided Filter (preserving fine hair strands)
-    // + morphology on the downscaled guide, then upscale to full source resolution.
+    // Refine matte lightly via integral-image color Guided Filter at compact guide resolution.
     let refined_matte = matte_map.map(|raw| {
         let guide = downscale_rgb(&rgb, 1024);
         let small_m = raw.resize_bilinear(guide.width(), guide.height());
@@ -514,11 +510,10 @@ fn process_single(
         let gf = guided_filter_color(&guide, &cleaned, radius, 5e-4);
         let mut blended = Vec::with_capacity(gf.data.len());
         for (&r, &g) in cleaned.data.iter().zip(gf.data.iter()) {
-            // Keep interior/exterior clean and only gently refine soft boundaries.
             let edge_w = (4.0 * r * (1.0 - r)).clamp(0.0, 1.0);
             blended.push((r * (1.0 - 0.55 * edge_w) + g * (0.55 * edge_w)).clamp(0.0, 1.0));
         }
-        GrayMap::new(gf.width, gf.height, blended).resize_bilinear(stats.width, stats.height)
+        GrayMap::new(gf.width, gf.height, blended)
     });
 
     let matte_stats = refined_matte.as_ref().map(|m| MatteStats {
@@ -552,6 +547,29 @@ fn process_single(
         )?;
     }
 
+    // Precompute compact region masks BEFORE dropping the full-res source buffer.
+    let needed_regions = collect_needed_regions(&recipe.regions);
+    let region_masks = if !needed_regions.is_empty() {
+        Some(build_region_masks(
+            &rgb,
+            &src_hash,
+            &needed_regions,
+            refined_matte.as_ref(),
+            depth_map.as_ref(),
+            cache,
+            scene_parser,
+            face_parser,
+        )?)
+    } else {
+        None
+    };
+    let debug_source = if debug {
+        Some(downscale_rgb(&rgb, 512))
+    } else {
+        None
+    };
+    drop(rgb);
+
     let tmp_dir = tempfile::tempdir().context("failed to create temp working directory")?;
     let graded_png = tmp_dir.path().join("graded_16bit.png");
     backend.render_grade(src_path, &graded_png, &plan.lightcraft_settings)?;
@@ -564,15 +582,17 @@ fn process_single(
     {
         let graded_rgb8 = final_f32.to_rgb8();
         let plate_rgb = if plan.lens_blur.anti_halo {
-            build_anti_halo_plate(&graded_rgb8, m, plan.lens_blur.hotspot_attenuation)
+            let m_full = m.resize_bilinear(graded_rgb8.width(), graded_rgb8.height());
+            build_anti_halo_plate(&graded_rgb8, &m_full, plan.lens_blur.hotspot_attenuation)
         } else {
             graded_rgb8
         };
         let plate_path = tmp_dir.path().join("plate.png");
         plate_rgb.save(&plate_path)?;
         if debug {
-            anti_halo_debug = Some(plate_rgb);
+            anti_halo_debug = Some(downscale_rgb(&plate_rgb, 512));
         }
+        drop(plate_rgb);
 
         if plan.lens_blur.use_depth_bands && depth_map.is_some() {
             let p_near = tmp_dir.path().join("blur_near.png");
@@ -610,21 +630,10 @@ fn process_single(
         }
     }
 
-    // Optional per-region adjustments (subject, face, skin, teeth, eyes, lips, sky, night_sky, water, foliage, etc.)
-    let needed_regions = collect_needed_regions(&recipe.regions);
+    // Optional per-region adjustments (sampled bilinearly from compact masks)
     let mut region_report = Vec::new();
-    if !needed_regions.is_empty() {
-        let masks = build_region_masks(
-            &rgb,
-            &src_hash,
-            &needed_regions,
-            refined_matte.as_ref(),
-            depth_map.as_ref(),
-            cache,
-            scene_parser,
-            face_parser,
-        )?;
-        region_report = apply_region_adjustments(&mut final_f32, &recipe.regions, &masks);
+    if let Some(ref masks) = region_masks {
+        region_report = apply_region_adjustments(&mut final_f32, &recipe.regions, masks);
     }
 
     final_f32.save_with_format(&out_path, quality)?;
@@ -642,12 +651,12 @@ fn process_single(
         println!("Applied regions: {summary}");
     }
 
-    if debug {
+    if let Some(ref dbg_src) = debug_source {
         let debug_path = out_path.with_extension("debug.png");
-        let final_rgb8 = final_f32.to_rgb8();
+        let final_rgb8 = downscale_rgb(&final_f32.to_rgb8(), 512);
         write_debug_contact_sheet(
             &debug_path,
-            &rgb,
+            dbg_src,
             refined_matte.as_ref(),
             depth_map.as_ref(),
             anti_halo_debug.as_ref(),
