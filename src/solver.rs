@@ -10,6 +10,10 @@ pub struct DepthStats {
     pub far_p90: f32,
     /// Dynamic range between near and far background (`0.0..=1.0`).
     pub depth_span: f32,
+    /// Mean depth of the subject matte (`0.0 = near, 1.0 = far`).
+    pub fg_mean_depth: f32,
+    /// Mean depth of the background (`0.0 = near, 1.0 = far`).
+    pub bg_mean_depth: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,13 +223,28 @@ pub fn solve(
     });
 
     // 4. Optical bokeh sizing (scaled from min(width, height))
-    let has_usable_matte = matte.is_some_and(|m| m.subject_fraction > 0.02 && m.subject_fraction < 0.98);
+    let has_usable_matte =
+        matte.is_some_and(|m| m.subject_fraction >= 0.05 && m.subject_fraction <= 0.90);
+    // Physical depth sanity check: real background bokeh requires the background to sit
+    // behind the subject (`bg_mean_depth > fg_mean_depth`). On macro/flat shots where the
+    // segmented "background" is actually closer (e.g. lips around teeth), skip blur.
+    let depth_fg_in_front = depth
+        .map(|d| d.bg_mean_depth > d.fg_mean_depth + 0.04)
+        .unwrap_or(true);
     let blur_enabled = !skip_blur
         && recipe.optics.mode != OpticsMode::None
         && recipe.optics.strength > 0.01
-        && has_usable_matte;
-    if !skip_blur && recipe.optics.mode != OpticsMode::None && !has_usable_matte {
-        notes.push("Optical blur skipped: no usable subject matte available".to_string());
+        && has_usable_matte
+        && depth_fg_in_front;
+    if !skip_blur && recipe.optics.mode != OpticsMode::None {
+        if !has_usable_matte {
+            notes.push("Optical blur skipped: no usable subject matte available".to_string());
+        } else if !depth_fg_in_front {
+            notes.push(
+                "Optical blur skipped: background is not behind subject (macro or flat scene)"
+                    .to_string(),
+            );
+        }
     }
 
     let radius = (recipe.optics.strength * 22.0 * res_scale).clamp(2.0, 95.0);
@@ -335,7 +354,9 @@ mod tests {
 
     #[test]
     fn scales_blur_radius_with_resolution() {
-        let recipe = Recipe::default();
+        let mut recipe = Recipe::default();
+        recipe.optics.mode = OpticsMode::DepthBokeh;
+        recipe.optics.strength = 0.55;
         let mut s_small = synthetic_warm_dark_scene();
         s_small.width = 1080;
         s_small.height = 1620;
@@ -348,6 +369,8 @@ mod tests {
             mid_p50: 0.4,
             far_p90: 0.9,
             depth_span: 0.8,
+            fg_mean_depth: 0.25,
+            bg_mean_depth: 0.72,
         };
         let p_small = solve(&recipe, &s_small, Some(&matte), Some(&depth), false);
         let p_large = solve(&recipe, &s_large, Some(&matte), Some(&depth), false);
@@ -355,5 +378,27 @@ mod tests {
         assert!(p_small.lens_blur.enabled);
         assert!(p_large.lens_blur.use_depth_bands);
         assert!(p_large.lens_blur.radius > p_small.lens_blur.radius * 1.5);
+    }
+
+    #[test]
+    fn skips_blur_when_background_is_closer_than_subject() {
+        let mut recipe = Recipe::default();
+        recipe.optics.mode = OpticsMode::DepthBokeh;
+        recipe.optics.strength = 0.65;
+        let scene = synthetic_warm_dark_scene();
+        let matte = MatteStats {
+            subject_fraction: 0.44,
+        };
+        // Macro mouth case: teeth ("subject") are deeper than surrounding lips ("background").
+        let depth = DepthStats {
+            near_p10: 0.1,
+            mid_p50: 0.4,
+            far_p90: 0.8,
+            depth_span: 0.7,
+            fg_mean_depth: 0.58,
+            bg_mean_depth: 0.22,
+        };
+        let plan = solve(&recipe, &scene, Some(&matte), Some(&depth), false);
+        assert!(!plan.lens_blur.enabled);
     }
 }

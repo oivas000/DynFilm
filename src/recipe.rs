@@ -213,8 +213,8 @@ impl Default for SeparationRecipe {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OpticsMode {
-    None,
     #[default]
+    None,
     UniformBokeh,
     DepthBokeh,
 }
@@ -241,8 +241,8 @@ pub struct OpticsRecipe {
 impl Default for OpticsRecipe {
     fn default() -> Self {
         Self {
-            mode: OpticsMode::DepthBokeh,
-            strength: 0.55,
+            mode: OpticsMode::None,
+            strength: 0.0,
             blades: 8,
             blade_curvature: 90.0,
             specular_threshold: 0.78,

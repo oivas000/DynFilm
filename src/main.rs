@@ -397,13 +397,20 @@ fn cmd_apply(
     // Free SceneModel before loading the next ONNX model.
     drop(scene_model);
 
-    // Pass 1: Matting model ONLY (drops session before loading Depth).
+    // Pass 1: Matting model ONLY (skip entirely if no photo's recipe requests blur or subject/bg masks).
+    let wants_matte = |r: &Recipe| {
+        (!no_blur && r.optics.mode != dynfilm::recipe::OpticsMode::None && r.optics.strength > 0.01)
+            || needs_face_parse(&collect_needed_regions(&r.regions))
+            || collect_needed_regions(&r.regions)
+                .iter()
+                .any(|k| matches!(k.as_str(), "subject" | "background" | "near_bg" | "far_bg"))
+    };
     let matting_id = cfg.find_installed_model(ModelSlot::Matting).map(|s| s.id);
-    if !no_blur && let Some(mid) = matting_id {
+    if let Some(mid) = matting_id {
         let uncached: Vec<usize> = jobs
             .iter()
             .enumerate()
-            .filter(|(_, j)| cache.load_map(&j.hash, "matte", mid).is_none())
+            .filter(|(_, j)| wants_matte(&j.recipe) && cache.load_map(&j.hash, "matte", mid).is_none())
             .map(|(i, _)| i)
             .collect();
         if !uncached.is_empty() {
@@ -421,14 +428,21 @@ fn cmd_apply(
         }
     }
 
-    // Pass 2: Depth model ONLY (drops session before loading SceneParse).
+    // Pass 2: Depth model ONLY (only when a photo's recipe actually requests depth_bokeh or depth bands).
+    let wants_depth = |r: &Recipe| {
+        (!no_blur && r.optics.mode == dynfilm::recipe::OpticsMode::DepthBokeh && r.optics.strength > 0.01)
+            || collect_needed_regions(&r.regions)
+                .iter()
+                .any(|k| matches!(k.as_str(), "near_bg" | "far_bg"))
+    };
     let depth_id = cfg.find_installed_model(ModelSlot::Depth).map(|s| s.id);
-    if !no_blur && let (Some(mid), Some(did)) = (matting_id, depth_id) {
+    if let (Some(mid), Some(did)) = (matting_id, depth_id) {
         let uncached: Vec<usize> = jobs
             .iter()
             .enumerate()
             .filter(|(_, j)| {
-                cache.load_map(&j.hash, "matte", mid).is_some()
+                wants_depth(&j.recipe)
+                    && cache.load_map(&j.hash, "matte", mid).is_some()
                     && cache.load_map(&j.hash, "depth", did).is_none()
             })
             .map(|(i, _)| i)
@@ -585,11 +599,35 @@ fn render_cached_job(
         let near = d.percentile(0.10);
         let mid = d.percentile(0.50);
         let far = d.percentile(0.90);
+        let (fg_mean_depth, bg_mean_depth) = if let Some(ref m) = refined_matte {
+            let (mut fs, mut fw, mut bs, mut bw) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let dw = d.width as usize;
+            let inv_w = if d.width > 1 { 1.0 / (d.width - 1) as f32 } else { 0.0 };
+            let inv_h = if d.height > 1 { 1.0 / (d.height - 1) as f32 } else { 0.0 };
+            for i in 0..d.data.len() {
+                let u = (i % dw) as f32 * inv_w;
+                let v = (i / dw) as f32 * inv_h;
+                let mv = m.sample_bilinear(u, v).clamp(0.0, 1.0) as f64;
+                let dv = d.data[i].clamp(0.0, 1.0) as f64;
+                fs += dv * mv;
+                fw += mv;
+                bs += dv * (1.0 - mv);
+                bw += 1.0 - mv;
+            }
+            (
+                if fw > 1.0 { (fs / fw) as f32 } else { 0.5 },
+                if bw > 1.0 { (bs / bw) as f32 } else { 0.5 },
+            )
+        } else {
+            (0.3, 0.7)
+        };
         DepthStats {
             near_p10: near,
             mid_p50: mid,
             far_p90: far,
             depth_span: (far - near).max(0.0),
+            fg_mean_depth,
+            bg_mean_depth,
         }
     });
 
@@ -607,6 +645,14 @@ fn render_cached_job(
             src_path.display(),
             live_budget.available_ram_mb
         );
+    }
+
+    if !plan.lens_blur.enabled && recipe.optics.mode != dynfilm::recipe::OpticsMode::None {
+        for note in &plan.notes {
+            if note.starts_with("Optical blur skipped") {
+                eprintln!("[qa] {}: {note}", src_path.display());
+            }
+        }
     }
 
     if save_grade {
