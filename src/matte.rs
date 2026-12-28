@@ -242,6 +242,12 @@ pub fn build_anti_halo_plate(
 ) -> RgbImage {
     let (w, h) = (src_rgb.width() as usize, src_rgb.height() as usize);
     let n = w * h;
+
+    // Dilate the subject mask slightly so feathery hair strands and dark edge pixels
+    // cannot contaminate the pull-fill background plate.
+    let dilate_r = ((w.min(h) as f32 * 0.004).round() as usize).clamp(2, 6);
+    let dilated_matte = dilate_max(&matte.data, w, h, dilate_r);
+
     let mut color = vec![[0.0f32; 3]; n];
     let mut weight = vec![0.0f32; n];
 
@@ -250,13 +256,13 @@ pub fn build_anti_halo_plate(
         let mut r = px[i * 3] as f32 / 255.0;
         let mut g = px[i * 3 + 1] as f32 / 255.0;
         let mut b = px[i * 3 + 2] as f32 / 255.0;
-        let m = matte.data[i].clamp(0.0, 1.0);
+        let m = dilated_matte[i].clamp(0.0, 1.0);
 
-        // Background confidence weight: discard subject pixels so they cannot bleed out.
-        let bg_w = if m < 0.12 {
+        // Background confidence weight: discard subject and near-edge halo pixels.
+        let bg_w = if m < 0.04 {
             1.0
-        } else if m < 0.35 {
-            (0.35 - m) / 0.23
+        } else if m < 0.16 {
+            (0.16 - m) / 0.12
         } else {
             0.0
         };
@@ -428,6 +434,38 @@ fn pull_fill_pyramid(
             } else {
                 out[idx] = interp;
             }
+        }
+    }
+    out
+}
+
+fn dilate_max(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let x0 = x.saturating_sub(radius);
+            let x1 = (x + radius + 1).min(w);
+            let mut mx = 0.0f32;
+            for sx in x0..x1 {
+                mx = mx.max(src[row + sx]);
+            }
+            tmp[row + x] = mx;
+        }
+    }
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let y0 = y.saturating_sub(radius);
+        let y1 = (y + radius + 1).min(h);
+        for x in 0..w {
+            let mut mx = 0.0f32;
+            for sy in y0..y1 {
+                mx = mx.max(tmp[sy * w + x]);
+            }
+            out[y * w + x] = mx;
         }
     }
     out
