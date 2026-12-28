@@ -251,6 +251,27 @@ pub fn find_model_spec(id: &str) -> Option<&'static ModelSpec> {
 }
 
 fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let p = PathBuf::from(local);
+            if !p.as_os_str().is_empty() {
+                return p.join("dynfilm");
+            }
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            let p = PathBuf::from(roaming);
+            if !p.as_os_str().is_empty() {
+                return p.join("dynfilm");
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Library/Application Support/dynfilm");
+        }
+    }
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         let p = PathBuf::from(xdg);
         if !p.as_os_str().is_empty() {

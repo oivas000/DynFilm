@@ -1,6 +1,7 @@
 use crate::cache::sha256_file;
 use crate::config::{AppConfig, MODEL_REGISTRY, ModelSlot, ModelSpec};
 use crate::matte::GrayMap;
+use crate::resources::ResourceBudget;
 use anyhow::{Context, Result, bail};
 use image::RgbImage;
 use std::collections::BTreeMap;
@@ -35,44 +36,59 @@ pub trait ParseModel: Send + Sync {
     ) -> Result<BTreeMap<String, GrayMap>>;
 }
 
-pub fn load_matting_model(cfg: &AppConfig) -> Result<Option<Box<dyn MattingModel>>> {
+pub fn load_matting_model(
+    cfg: &AppConfig,
+    budget: &ResourceBudget,
+) -> Result<Option<Box<dyn MattingModel>>> {
     let Some(spec) = cfg.find_installed_model(ModelSlot::Matting) else {
         return Ok(None);
     };
     let path = cfg.model_path(spec);
-    build_onnx_matting(spec, &path).map(Some)
+    build_onnx_matting(spec, &path, budget).map(Some)
 }
 
-pub fn load_depth_model(cfg: &AppConfig) -> Result<Option<Box<dyn DepthModel>>> {
+pub fn load_depth_model(
+    cfg: &AppConfig,
+    budget: &ResourceBudget,
+) -> Result<Option<Box<dyn DepthModel>>> {
     let Some(spec) = cfg.find_installed_model(ModelSlot::Depth) else {
         return Ok(None);
     };
     let path = cfg.model_path(spec);
-    build_onnx_depth(spec, &path).map(Some)
+    build_onnx_depth(spec, &path, budget).map(Some)
 }
 
-pub fn load_scene_model(cfg: &AppConfig) -> Result<Option<Box<dyn SceneModel>>> {
+pub fn load_scene_model(
+    cfg: &AppConfig,
+    budget: &ResourceBudget,
+) -> Result<Option<Box<dyn SceneModel>>> {
     let Some(spec) = cfg.find_installed_model(ModelSlot::Scene) else {
         return Ok(None);
     };
     let path = cfg.model_path(spec);
-    build_onnx_scene(spec, &path).map(Some)
+    build_onnx_scene(spec, &path, budget).map(Some)
 }
 
-pub fn load_scene_parse_model(cfg: &AppConfig) -> Result<Option<Box<dyn ParseModel>>> {
+pub fn load_scene_parse_model(
+    cfg: &AppConfig,
+    budget: &ResourceBudget,
+) -> Result<Option<Box<dyn ParseModel>>> {
     let Some(spec) = cfg.find_installed_model(ModelSlot::SceneParse) else {
         return Ok(None);
     };
     let path = cfg.model_path(spec);
-    build_onnx_parse(spec, &path).map(Some)
+    build_onnx_parse(spec, &path, budget).map(Some)
 }
 
-pub fn load_face_parse_model(cfg: &AppConfig) -> Result<Option<Box<dyn ParseModel>>> {
+pub fn load_face_parse_model(
+    cfg: &AppConfig,
+    budget: &ResourceBudget,
+) -> Result<Option<Box<dyn ParseModel>>> {
     let Some(spec) = cfg.find_installed_model(ModelSlot::FaceParse) else {
         return Ok(None);
     };
     let path = cfg.model_path(spec);
-    build_onnx_parse(spec, &path).map(Some)
+    build_onnx_parse(spec, &path, budget).map(Some)
 }
 
 pub fn print_model_status(cfg: &AppConfig) {
@@ -169,6 +185,7 @@ mod onnx_impl {
     use super::*;
     use crate::analyze::downscale_rgb;
     use ort::environment::Environment;
+    use ort::ep;
     use ort::session::{Session, builder::GraphOptimizationLevel};
     use ort::value::Tensor;
     use std::sync::OnceLock;
@@ -187,12 +204,21 @@ mod onnx_impl {
         Ok(ORT_ENV.get().expect("ORT_ENV initialized"))
     }
 
-    fn build_session(path: &Path) -> Result<Session> {
+    fn build_session(path: &Path, budget: &ResourceBudget) -> Result<Session> {
         let env = ort_env()?;
+        let cpu_ep = ep::CPU::default()
+            .with_arena_allocator(budget.use_ort_arena)
+            .build();
         Session::builder(env)
             .map_err(|e| anyhow::anyhow!("failed to create ONNX session builder: {e}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| anyhow::anyhow!("failed to set ONNX optimization level: {e}"))?
+            .with_intra_threads(budget.ort_threads)
+            .map_err(|e| anyhow::anyhow!("failed to set ONNX intra threads: {e}"))?
+            .with_memory_pattern(budget.use_memory_pattern)
+            .map_err(|e| anyhow::anyhow!("failed to configure ONNX memory pattern: {e}"))?
+            .with_execution_providers([cpu_ep])
+            .map_err(|e| anyhow::anyhow!("failed to configure ONNX CPU provider: {e}"))?
             .commit_from_file(path)
             .map_err(|e| anyhow::anyhow!("failed to load ONNX model {}: {e}", path.display()))
     }
@@ -213,8 +239,9 @@ mod onnx_impl {
             sigmoid: bool,
             normalize_minmax: bool,
             invert_output: bool,
+            budget: &ResourceBudget,
         ) -> Result<Self> {
-            let session = build_session(path)?;
+            let session = build_session(path, budget)?;
             Ok(Self {
                 id: spec.id.to_string(),
                 input_size: spec.input_size,
@@ -323,8 +350,8 @@ mod onnx_impl {
     }
 
     impl OnnxSceneRunner {
-        pub fn open(spec: &ModelSpec, path: &Path) -> Result<Self> {
-            let session = build_session(path)?;
+        pub fn open(spec: &ModelSpec, path: &Path, budget: &ResourceBudget) -> Result<Self> {
+            let session = build_session(path, budget)?;
             Ok(Self {
                 id: spec.id.to_string(),
                 input_size: spec.input_size,
@@ -368,8 +395,8 @@ mod onnx_impl {
     }
 
     impl OnnxParseRunner {
-        pub fn open(spec: &ModelSpec, path: &Path) -> Result<Self> {
-            let session = build_session(path)?;
+        pub fn open(spec: &ModelSpec, path: &Path, budget: &ResourceBudget) -> Result<Self> {
+            let session = build_session(path, budget)?;
             Ok(Self {
                 id: spec.id.to_string(),
                 input_size: spec.input_size,
@@ -467,35 +494,57 @@ mod onnx_impl {
 }
 
 #[cfg(feature = "onnx")]
-fn build_onnx_matting(spec: &ModelSpec, path: &Path) -> Result<Box<dyn MattingModel>> {
-    // BiRefNet/BEN2/RMBG output logits or probabilities; sigmoid handles raw logits cleanly
-    // when values lie outside [0, 1].
+fn build_onnx_matting(
+    spec: &ModelSpec,
+    path: &Path,
+    budget: &ResourceBudget,
+) -> Result<Box<dyn MattingModel>> {
     Ok(Box::new(onnx_impl::OnnxGrayRunner::open(
-        spec, path, true, true, false,
+        spec, path, true, true, false, budget,
     )?))
 }
 
 #[cfg(feature = "onnx")]
-fn build_onnx_depth(spec: &ModelSpec, path: &Path) -> Result<Box<dyn DepthModel>> {
+fn build_onnx_depth(
+    spec: &ModelSpec,
+    path: &Path,
+    budget: &ResourceBudget,
+) -> Result<Box<dyn DepthModel>> {
     // Depth Anything V2 / DA3 output disparity (near = high); invert so 0.0 = near, 1.0 = far.
     let invert = spec.id.starts_with("depth-anything");
     Ok(Box::new(onnx_impl::OnnxGrayRunner::open(
-        spec, path, false, true, invert,
+        spec, path, false, true, invert, budget,
     )?))
 }
 
 #[cfg(feature = "onnx")]
-fn build_onnx_scene(spec: &ModelSpec, path: &Path) -> Result<Box<dyn SceneModel>> {
-    Ok(Box::new(onnx_impl::OnnxSceneRunner::open(spec, path)?))
+fn build_onnx_scene(
+    spec: &ModelSpec,
+    path: &Path,
+    budget: &ResourceBudget,
+) -> Result<Box<dyn SceneModel>> {
+    Ok(Box::new(onnx_impl::OnnxSceneRunner::open(
+        spec, path, budget,
+    )?))
 }
 
 #[cfg(feature = "onnx")]
-fn build_onnx_parse(spec: &ModelSpec, path: &Path) -> Result<Box<dyn ParseModel>> {
-    Ok(Box::new(onnx_impl::OnnxParseRunner::open(spec, path)?))
+fn build_onnx_parse(
+    spec: &ModelSpec,
+    path: &Path,
+    budget: &ResourceBudget,
+) -> Result<Box<dyn ParseModel>> {
+    Ok(Box::new(onnx_impl::OnnxParseRunner::open(
+        spec, path, budget,
+    )?))
 }
 
 #[cfg(not(feature = "onnx"))]
-fn build_onnx_matting(spec: &ModelSpec, _path: &Path) -> Result<Box<dyn MattingModel>> {
+fn build_onnx_matting(
+    spec: &ModelSpec,
+    _path: &Path,
+    _budget: &ResourceBudget,
+) -> Result<Box<dyn MattingModel>> {
     bail!(
         "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
         spec.id
@@ -503,7 +552,11 @@ fn build_onnx_matting(spec: &ModelSpec, _path: &Path) -> Result<Box<dyn MattingM
 }
 
 #[cfg(not(feature = "onnx"))]
-fn build_onnx_depth(spec: &ModelSpec, _path: &Path) -> Result<Box<dyn DepthModel>> {
+fn build_onnx_depth(
+    spec: &ModelSpec,
+    _path: &Path,
+    _budget: &ResourceBudget,
+) -> Result<Box<dyn DepthModel>> {
     bail!(
         "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
         spec.id
@@ -511,7 +564,11 @@ fn build_onnx_depth(spec: &ModelSpec, _path: &Path) -> Result<Box<dyn DepthModel
 }
 
 #[cfg(not(feature = "onnx"))]
-fn build_onnx_scene(spec: &ModelSpec, _path: &Path) -> Result<Box<dyn SceneModel>> {
+fn build_onnx_scene(
+    spec: &ModelSpec,
+    _path: &Path,
+    _budget: &ResourceBudget,
+) -> Result<Box<dyn SceneModel>> {
     bail!(
         "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
         spec.id
@@ -519,7 +576,11 @@ fn build_onnx_scene(spec: &ModelSpec, _path: &Path) -> Result<Box<dyn SceneModel
 }
 
 #[cfg(not(feature = "onnx"))]
-fn build_onnx_parse(spec: &ModelSpec, _path: &Path) -> Result<Box<dyn ParseModel>> {
+fn build_onnx_parse(
+    spec: &ModelSpec,
+    _path: &Path,
+    _budget: &ResourceBudget,
+) -> Result<Box<dyn ParseModel>> {
     bail!(
         "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
         spec.id

@@ -152,9 +152,128 @@ pub fn needs_face_parse(needed: &BTreeSet<String>) -> bool {
     needed.iter().any(|k| FACE_NEEDS.contains(&k.as_str()))
 }
 
+/// Precomputes and caches ADE20K scene-parse maps for one image (used in single-model batch pass).
+pub fn ensure_scene_parse_cached(
+    src_rgb: &RgbImage,
+    src_hash: &str,
+    needed: &BTreeSet<String>,
+    cache: &DiskCache,
+    parser: &mut dyn ParseModel,
+    max_dim: u32,
+) -> Result<()> {
+    if !needs_scene_parse(needed) {
+        return Ok(());
+    }
+    let model_id = parser.id().to_string();
+    let wants_foliage = needed.contains("foliage")
+        || needed.contains("greenery")
+        || needed.contains("trees")
+        || needed.contains("plants")
+        || needed.contains("grass");
+    let missing: Vec<(&str, &[usize])> = ADE_GROUPS
+        .iter()
+        .copied()
+        .filter(|(k, _)| {
+            let wanted = needed.contains(*k)
+                || (*k == "sky" && (needed.contains("night_sky") || needed.contains("clouds")))
+                || (*k == "foliage" && wants_foliage);
+            wanted && cache.load_map(src_hash, &format!("seg_{k}"), &model_id).is_none()
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let seg_input = crate::analyze::downscale_rgb(src_rgb, max_dim.max(256));
+    let predicted = parser.predict_groups(&seg_input, &missing)?;
+    for (k, map) in predicted {
+        let _ = cache.save_map(
+            src_hash,
+            &format!("seg_{k}"),
+            &model_id,
+            map.width,
+            map.height,
+            &map.data,
+        );
+    }
+    Ok(())
+}
+
+/// Precomputes and caches head-crop face-parsing maps for one image (used in single-model batch pass).
+pub fn ensure_face_parse_cached(
+    src_rgb: &RgbImage,
+    src_hash: &str,
+    needed: &BTreeSet<String>,
+    matte: Option<&GrayMap>,
+    cache: &DiskCache,
+    parser: &mut dyn ParseModel,
+) -> Result<()> {
+    if !needs_face_parse(needed) {
+        return Ok(());
+    }
+    let model_id = parser.id().to_string();
+    let cache_key_suffix = if matte.is_some() {
+        format!("{model_id}_crop")
+    } else {
+        model_id.clone()
+    };
+    let missing: Vec<(&str, &[usize])> = FACE_GROUPS
+        .iter()
+        .copied()
+        .filter(|(k, _)| {
+            cache
+                .load_map(src_hash, &format!("face_{k}"), &cache_key_suffix)
+                .is_none()
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let (orig_w, orig_h) = src_rgb.dimensions();
+    let work_scale = 1024.0 / orig_w.max(orig_h).max(1) as f32;
+    let w = if work_scale < 1.0 {
+        ((orig_w as f32 * work_scale).round() as u32).max(1)
+    } else {
+        orig_w
+    };
+    let h = if work_scale < 1.0 {
+        ((orig_h as f32 * work_scale).round() as u32).max(1)
+    } else {
+        orig_h
+    };
+    let (x0, y0, cw, ch) = compute_head_crop_box(orig_w, orig_h, matte);
+    let crop_rgb = image::imageops::crop_imm(src_rgb, x0, y0, cw, ch).to_image();
+    let predicted = parser.predict_groups(&crop_rgb, &missing)?;
+    let sx = w as f32 / orig_w.max(1) as f32;
+    let sy = h as f32 / orig_h.max(1) as f32;
+    let dx0 = (x0 as f32 * sx).floor() as u32;
+    let dy0 = (y0 as f32 * sy).floor() as u32;
+    let dcw = ((cw as f32 * sx).round() as u32).max(1).min(w.saturating_sub(dx0));
+    let dch = ((ch as f32 * sy).round() as u32).max(1).min(h.saturating_sub(dy0));
+    for (k, crop_map) in predicted {
+        let mut proj = vec![0.0f32; w as usize * h as usize];
+        let resized = crop_map.resize_bilinear(dcw, dch);
+        for cy in 0..dch {
+            let dy = (dy0 + cy) as usize;
+            for cx in 0..dcw {
+                let dx = (dx0 + cx) as usize;
+                proj[dy * w as usize + dx] = resized.data[cy as usize * dcw as usize + cx as usize];
+            }
+        }
+        let _ = cache.save_map(
+            src_hash,
+            &format!("face_{k}"),
+            &cache_key_suffix,
+            w,
+            h,
+            &proj,
+        );
+    }
+    Ok(())
+}
+
 /// Builds all needed region masks at a compact working resolution (`<= 1024 px` long edge)
-/// using ONNX parsers (cached when possible) with deterministic pure-Rust fallbacks.
-/// Sampling masks bilinearly during compositing avoids allocating dozens of full-res float32 buffers.
+/// from cached semantic/face parse outputs (and/or live parsers if provided), with pure-Rust
+/// fallbacks for missing models or derived regions (`night_sky`, `teeth`, `clouds`, etc.).
 #[allow(clippy::too_many_arguments)]
 pub fn build_region_masks(
     src_rgb: &RgbImage,
@@ -163,6 +282,8 @@ pub fn build_region_masks(
     matte: Option<&GrayMap>,
     depth: Option<&GrayMap>,
     cache: &DiskCache,
+    scene_parse_id: Option<&str>,
+    face_parse_id: Option<&str>,
     scene_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
     face_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
 ) -> Result<BTreeMap<String, GrayMap>> {
@@ -173,11 +294,13 @@ pub fn build_region_masks(
     let work_depth = depth.map(|d| d.resize_bilinear(w, h));
     let mut raw: BTreeMap<String, GrayMap> = BTreeMap::new();
 
-    // 1. Scene parsing (ADE20K SegFormer)
+    // 1. Scene parsing (load from cache using model ID even when the live session is already dropped)
+    let resolved_scene_id = scene_parse_id
+        .map(str::to_string)
+        .or_else(|| scene_parser.map(|p| p.lock().unwrap().id().to_string()));
     if needs_scene_parse(needed)
-        && let Some(parser_arc) = scene_parser
+        && let Some(model_id) = resolved_scene_id
     {
-        let model_id = parser_arc.lock().unwrap().id().to_string();
         let wants_foliage = needed.contains("foliage")
             || needed.contains("greenery")
             || needed.contains("trees")
@@ -201,7 +324,9 @@ pub fn build_region_masks(
                 missing.push((k, ids));
             }
         }
-        if !missing.is_empty() {
+        if !missing.is_empty()
+            && let Some(parser_arc) = scene_parser
+        {
             let seg_input = crate::analyze::downscale_rgb(&work_rgb, 640);
             let predicted = parser_arc.lock().unwrap().predict_groups(&seg_input, &missing)?;
             for (k, map) in predicted {
@@ -212,11 +337,13 @@ pub fn build_region_masks(
         }
     }
 
-    // 2. Face / human parsing (SegFormer-B5) on a tight head/upper-subject crop for sharp teeth/eyes/lips!
+    // 2. Face / human parsing (load from cache using model ID even when the live session is already dropped)
+    let resolved_face_id = face_parse_id
+        .map(str::to_string)
+        .or_else(|| face_parser.map(|p| p.lock().unwrap().id().to_string()));
     if needs_face_parse(needed)
-        && let Some(parser_arc) = face_parser
+        && let Some(model_id) = resolved_face_id
     {
-        let model_id = parser_arc.lock().unwrap().id().to_string();
         let cache_key_suffix = if work_matte.is_some() {
             format!("{model_id}_crop")
         } else {
@@ -227,11 +354,15 @@ pub fn build_region_masks(
             let cache_kind = format!("face_{k}");
             if let Some((cw, ch, data)) = cache.load_map(src_hash, &cache_kind, &cache_key_suffix) {
                 raw.insert(k.to_string(), GrayMap::new(cw, ch, data).resize_bilinear(w, h));
+            } else if let Some((cw, ch, data)) = cache.load_map(src_hash, &cache_kind, &model_id) {
+                raw.insert(k.to_string(), GrayMap::new(cw, ch, data).resize_bilinear(w, h));
             } else {
                 missing.push((k, ids));
             }
         }
-        if !missing.is_empty() {
+        if !missing.is_empty()
+            && let Some(parser_arc) = face_parser
+        {
             // Crop from full-res source for maximum teeth/eye sharpness, then project onto work grid.
             let (orig_w, orig_h) = src_rgb.dimensions();
             let (x0, y0, cw, ch) = compute_head_crop_box(orig_w, orig_h, matte);

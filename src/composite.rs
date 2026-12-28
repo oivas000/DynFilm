@@ -139,6 +139,81 @@ impl F32Image {
     }
 }
 
+/// Streams blurred depth bands one at a time directly into `fg` in place so we never
+/// hold `bg_near`, `bg_mid`, and `bg_far` simultaneously in RAM.
+/// `band_idx`: `0 = near`, `1 = mid`, `2 = far`.
+pub fn accumulate_depth_band(
+    fg: &mut F32Image,
+    band: &F32Image,
+    band_idx: usize,
+    matte: &GrayMap,
+    depth: &GrayMap,
+    sep: &SeparationParams,
+) {
+    let w = fg.width as usize;
+    let inv_w = if fg.width > 1 { 1.0 / (fg.width - 1) as f32 } else { 0.0 };
+    let inv_h = if fg.height > 1 { 1.0 / (fg.height - 1) as f32 } else { 0.0 };
+    let exp_mult_full = 2.0f32.powf(sep.bg_exposure_ev);
+    let temp_norm = (sep.bg_temp_shift_k / 2000.0).clamp(-1.0, 1.0);
+    let r_gain_full = (1.0 + temp_norm * 0.14).clamp(0.75, 1.30);
+    let b_gain_full = (1.0 - temp_norm * 0.16).clamp(0.75, 1.30);
+
+    for i in 0..fg.data.len() {
+        let u = (i % w) as f32 * inv_w;
+        let v = (i / w) as f32 * inv_h;
+        let alpha = matte.sample_bilinear(u, v).clamp(0.0, 1.0);
+        let bg_alpha = 1.0 - alpha;
+        if bg_alpha < 1e-4 {
+            continue;
+        }
+        let d = depth.sample_bilinear(u, v).clamp(0.0, 1.0);
+        let band_w = match band_idx {
+            0 => if d < 0.5 { 1.0 - d * 2.0 } else { 0.0 },
+            1 => if d < 0.5 { d * 2.0 } else { 1.0 - (d - 0.5) * 2.0 },
+            _ => if d >= 0.5 { (d - 0.5) * 2.0 } else { 0.0 },
+        };
+        if band_w < 1e-4 {
+            continue;
+        }
+        let sw = (0.35 + 0.65 * d).clamp(0.0, 1.0);
+        let mut r = band.data[i][0]
+            * (1.0 + (exp_mult_full - 1.0) * sw)
+            * (1.0 + (r_gain_full - 1.0) * sw);
+        let mut g = band.data[i][1] * (1.0 + (exp_mult_full - 1.0) * sw);
+        let mut b = band.data[i][2]
+            * (1.0 + (exp_mult_full - 1.0) * sw)
+            * (1.0 + (b_gain_full - 1.0) * sw);
+        if sep.bg_sat_shift.abs() > 1e-3 {
+            let luma = rgb_luma(r, g, b);
+            let sat_mult = (1.0 + sep.bg_sat_shift * sw).clamp(0.0, 2.0);
+            r = luma + (r - luma) * sat_mult;
+            g = luma + (g - luma) * sat_mult;
+            b = luma + (b - luma) * sat_mult;
+        }
+        // On the first contributing band, scale fg by alpha first.
+        // We compute fg * alpha once before calling accumulate_depth_band via `premultiply_fg`.
+        let wt = bg_alpha * band_w;
+        fg.data[i][0] = (fg.data[i][0] + r.clamp(0.0, 1.0) * wt).clamp(0.0, 1.0);
+        fg.data[i][1] = (fg.data[i][1] + g.clamp(0.0, 1.0) * wt).clamp(0.0, 1.0);
+        fg.data[i][2] = (fg.data[i][2] + b.clamp(0.0, 1.0) * wt).clamp(0.0, 1.0);
+    }
+}
+
+/// Premultiplies foreground pixels by `matte` in place before streaming background bands.
+pub fn premultiply_fg(fg: &mut F32Image, matte: &GrayMap) {
+    let w = fg.width as usize;
+    let inv_w = if fg.width > 1 { 1.0 / (fg.width - 1) as f32 } else { 0.0 };
+    let inv_h = if fg.height > 1 { 1.0 / (fg.height - 1) as f32 } else { 0.0 };
+    for i in 0..fg.data.len() {
+        let u = (i % w) as f32 * inv_w;
+        let v = (i / w) as f32 * inv_h;
+        let alpha = matte.sample_bilinear(u, v).clamp(0.0, 1.0);
+        fg.data[i][0] *= alpha;
+        fg.data[i][1] *= alpha;
+        fg.data[i][2] *= alpha;
+    }
+}
+
 /// Blends sharp foreground over either a single blurred background or 3-band depth bokeh
 /// (`0.35x`, `0.70x`, `1.00x`), applying optional depth-weighted background separation grading.
 pub fn composite_subject_over_bg(
@@ -244,6 +319,62 @@ mod tests {
         let out = composite_subject_over_bg(&fg, &bg, None, None, &matte, Some(&depth), &sep);
         assert!((out.data[0][0] - 0.8).abs() < 1e-4);
         assert!((out.data[1][0] - 0.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn streaming_depth_bands_match_batch_composite() {
+        let fg_orig = F32Image {
+            width: 4,
+            height: 1,
+            data: vec![[0.9, 0.2, 0.1]; 4],
+        };
+        let b_near = F32Image {
+            width: 4,
+            height: 1,
+            data: vec![[0.1, 0.2, 0.8]; 4],
+        };
+        let b_mid = F32Image {
+            width: 4,
+            height: 1,
+            data: vec![[0.2, 0.7, 0.3]; 4],
+        };
+        let b_far = F32Image {
+            width: 4,
+            height: 1,
+            data: vec![[0.8, 0.7, 0.2]; 4],
+        };
+        let matte = GrayMap::new(4, 1, vec![1.0, 0.5, 0.0, 0.2]);
+        let depth = GrayMap::new(4, 1, vec![0.0, 0.25, 0.75, 1.0]);
+        let sep = SeparationParams {
+            bg_exposure_ev: -0.3,
+            bg_temp_shift_k: -200.0,
+            bg_sat_shift: -0.1,
+        };
+        let ref_out = composite_subject_over_bg(
+            &fg_orig,
+            &b_near,
+            Some(&b_mid),
+            Some(&b_far),
+            &matte,
+            Some(&depth),
+            &sep,
+        );
+        let mut streamed = fg_orig.clone();
+        premultiply_fg(&mut streamed, &matte);
+        accumulate_depth_band(&mut streamed, &b_near, 0, &matte, &depth, &sep);
+        accumulate_depth_band(&mut streamed, &b_mid, 1, &matte, &depth, &sep);
+        accumulate_depth_band(&mut streamed, &b_far, 2, &matte, &depth, &sep);
+
+        for i in 0..4 {
+            for ch in 0..3 {
+                assert!(
+                    (streamed.data[i][ch] - ref_out.data[i][ch]).abs() < 1e-4,
+                    "pixel {i} ch {ch}: streamed={} ref={}",
+                    streamed.data[i][ch],
+                    ref_out.data[i][ch]
+                );
+            }
+        }
     }
 
     #[test]

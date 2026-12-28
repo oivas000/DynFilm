@@ -4,8 +4,8 @@ use dynfilm::analyze::{SceneStats, analyze_image, downscale_rgb, load_oriented_r
 use dynfilm::backends::RenderBackend;
 use dynfilm::backends::artcraft::ArtCraftBackend;
 use dynfilm::cache::{DiskCache, sha256_file};
-use dynfilm::composite::{F32Image, composite_subject_over_bg};
-use dynfilm::config::{AppConfig, find_model_spec};
+use dynfilm::composite::{F32Image, accumulate_depth_band, composite_subject_over_bg, premultiply_fg};
+use dynfilm::config::{AppConfig, ModelSlot, find_model_spec};
 use dynfilm::designer::{
     design_from_image_stats, design_from_keywords, design_with_llm, load_recipe_dir,
     refine_with_llm, select_auto_recipe,
@@ -14,20 +14,20 @@ use dynfilm::matte::{
     GrayMap, build_anti_halo_plate, cleanup_matte_morphology, guided_filter_color,
 };
 use dynfilm::perceive::{
-    ParseModel, fetch_model, load_depth_model, load_face_parse_model, load_matting_model,
-    load_scene_model, load_scene_parse_model, print_model_status, verify_models,
+    fetch_model, load_depth_model, load_face_parse_model, load_matting_model, load_scene_model,
+    load_scene_parse_model, print_model_status, verify_models,
 };
 use dynfilm::qa::{collect_warnings, write_debug_contact_sheet};
 use dynfilm::recipe::Recipe;
 use dynfilm::regions::{
-    apply_region_adjustments, build_region_masks, collect_needed_regions, needs_face_parse,
-    needs_scene_parse, print_supported_regions,
+    apply_region_adjustments, build_region_masks, collect_needed_regions, ensure_face_parse_cached,
+    ensure_scene_parse_cached, needs_face_parse, needs_scene_parse, print_supported_regions,
 };
+use dynfilm::resources::ResourceBudget;
 use dynfilm::solver::{DepthStats, MatteStats, ResolvedPlan, solve};
 use image::RgbImage;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 const SUPPORTED_EXTS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "webp"];
 const DEFAULT_JPEG_QUALITY: u8 = 95;
@@ -312,11 +312,15 @@ fn cmd_apply(
 
     let files = collect_input_images(input)?;
     let is_batch = input.is_dir();
+    if is_batch {
+        let out_dir = output.context("batch mode requires -o <output_dir>")?;
+        fs::create_dir_all(out_dir)?;
+    }
+
+    let budget = ResourceBudget::detect();
+    eprintln!("[resources] {}", budget.summary());
 
     let cache = DiskCache::new(cfg.cache_dir.clone());
-    let matting = load_matting_model(cfg)?.map(|m| Arc::new(Mutex::new(m)));
-    let depth = load_depth_model(cfg)?.map(|m| Arc::new(Mutex::new(m)));
-    let scene_model = load_scene_model(cfg)?.map(|m| Arc::new(Mutex::new(m)));
     let auto_recipes = match auto_scene_dir {
         Some(dir) => Some(load_recipe_dir(dir)?),
         None => None,
@@ -327,194 +331,240 @@ fn cmd_apply(
         (None, false) => Some(Recipe::default()),
     };
 
-    // Only load heavy semantic/face parsers when at least one active recipe requests them.
-    let mut want_scene_parse = false;
-    let mut want_face_parse = false;
-    let mut check_recipe = |r: &Recipe| {
-        let needed = collect_needed_regions(&r.regions);
-        want_scene_parse |= needs_scene_parse(&needed);
-        want_face_parse |= needs_face_parse(&needed);
-    };
-    if let Some(ref r) = single_recipe {
-        check_recipe(r);
+    // Pass 0: gather image metadata + hashes + resolve recipes (loads/drops SceneModel alone).
+    struct JobItem {
+        src: PathBuf,
+        hash: String,
+        stats: SceneStats,
+        recipe: Recipe,
+        match_note: String,
+        out_path: PathBuf,
     }
-    if let Some(ref list) = auto_recipes {
-        for (_, r) in list {
-            check_recipe(r);
-        }
-    }
-    let scene_parser: Option<Arc<Mutex<Box<dyn ParseModel>>>> = if want_scene_parse {
-        load_scene_parse_model(cfg)?.map(|m| Arc::new(Mutex::new(m)))
+    let mut jobs: Vec<JobItem> = Vec::with_capacity(files.len());
+    let mut scene_model = if auto_recipes.is_some() {
+        load_scene_model(cfg, &budget)?
     } else {
         None
     };
-    let face_parser: Option<Arc<Mutex<Box<dyn ParseModel>>>> = if want_face_parse {
-        load_face_parse_model(cfg)?.map(|m| Arc::new(Mutex::new(m)))
-    } else {
-        None
-    };
+    for src in &files {
+        let rgb = load_oriented_rgb(src)?;
+        let stats = analyze_image(&rgb);
+        let (recipe, match_note) = if let Some(ref r) = single_recipe {
+            (r.clone(), "explicit".to_string())
+        } else if let Some(ref recipes) = auto_recipes {
+            let emb = scene_model
+                .as_mut()
+                .and_then(|m| m.embed(&rgb).ok());
+            select_auto_recipe(recipes, &stats, emb.as_deref())
+        } else {
+            (Recipe::default(), "default".to_string())
+        };
+        let out_path = if is_batch {
+            derive_output_path(src, &recipe.name, output)
+        } else {
+            let default_out = derive_output_path(src, &recipe.name, None);
+            let target = output.unwrap_or(default_out.as_path());
+            if target.is_dir() {
+                derive_output_path(src, &recipe.name, Some(target))
+            } else {
+                target.to_path_buf()
+            }
+        };
+        ensure_not_overwriting_source(src, &out_path)?;
+        let hash = sha256_file(src)?;
+        jobs.push(JobItem {
+            src: src.clone(),
+            hash,
+            stats,
+            recipe,
+            match_note,
+            out_path,
+        });
+        drop(rgb);
+    }
+    // Free SceneModel before loading the next ONNX model.
+    drop(scene_model);
 
-    if is_batch {
-        let out_dir = output.context("batch mode requires -o <output_dir>")?;
-        fs::create_dir_all(out_dir)?;
-        // Process photos sequentially in batch mode: ONNX Runtime, lightcraft-cli, and
-        // photocraft-cli already parallelize internally across all CPU cores, so running
-        // multiple 24-33 MP photos concurrently only multiplies RAM into OOM kills.
-        let mut errs = Vec::new();
-        for src in &files {
-            if let Err(err) = process_single(
-                src,
-                out_dir,
-                true,
-                single_recipe.as_ref(),
-                auto_recipes.as_deref(),
-                &backend,
-                &cache,
-                matting.as_ref(),
-                depth.as_ref(),
-                scene_model.as_ref(),
-                scene_parser.as_ref(),
-                face_parser.as_ref(),
-                save_grade,
-                debug,
-                no_blur,
-                quality,
-            ) {
-                errs.push(format!("{}: {err:#}", src.display()));
+    // Pass 1: Matting model ONLY (drops session before loading Depth).
+    let matting_id = cfg.find_installed_model(ModelSlot::Matting).map(|s| s.id);
+    if !no_blur && let Some(mid) = matting_id {
+        let uncached: Vec<usize> = jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| cache.load_map(&j.hash, "matte", mid).is_none())
+            .map(|(i, _)| i)
+            .collect();
+        if !uncached.is_empty() {
+            let b = ResourceBudget::detect();
+            if let Some(mut model) = load_matting_model(cfg, &b)? {
+                for idx in uncached {
+                    let j = &jobs[idx];
+                    let rgb = load_oriented_rgb(&j.src)?;
+                    let work = downscale_rgb(&rgb, b.matting_max_dim);
+                    drop(rgb);
+                    let raw = model.predict_matte(&work)?;
+                    let _ = cache.save_map(&j.hash, "matte", mid, raw.width, raw.height, &raw.data);
+                }
             }
         }
-        if !errs.is_empty() {
-            for e in &errs {
-                eprintln!("[error] {e}");
+    }
+
+    // Pass 2: Depth model ONLY (drops session before loading SceneParse).
+    let depth_id = cfg.find_installed_model(ModelSlot::Depth).map(|s| s.id);
+    if !no_blur && let (Some(mid), Some(did)) = (matting_id, depth_id) {
+        let uncached: Vec<usize> = jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| {
+                cache.load_map(&j.hash, "matte", mid).is_some()
+                    && cache.load_map(&j.hash, "depth", did).is_none()
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !uncached.is_empty() {
+            let b = ResourceBudget::detect();
+            if let Some(mut model) = load_depth_model(cfg, &b)? {
+                for idx in uncached {
+                    let j = &jobs[idx];
+                    let rgb = load_oriented_rgb(&j.src)?;
+                    let work = downscale_rgb(&rgb, b.depth_max_dim);
+                    drop(rgb);
+                    let raw = model.predict_depth(&work)?;
+                    let _ = cache.save_map(&j.hash, "depth", did, raw.width, raw.height, &raw.data);
+                }
             }
-            bail!("{} file(s) failed during batch apply", errs.len());
         }
-    } else {
-        let src = &files[0];
-        let default_out = derive_output_path(
-            src,
-            single_recipe
-                .as_ref()
-                .map(|r| r.name.as_str())
-                .unwrap_or("dynfilm"),
-            None,
-        );
-        let out_target = output.unwrap_or(default_out.as_path());
-        process_single(
-            src,
-            out_target,
-            false,
-            single_recipe.as_ref(),
-            auto_recipes.as_deref(),
+    }
+
+    // Pass 3: Scene parsing model ONLY (drops session before loading FaceParse).
+    let need_scene_jobs: Vec<usize> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, j)| needs_scene_parse(&collect_needed_regions(&j.recipe.regions)))
+        .map(|(i, _)| i)
+        .collect();
+    if !need_scene_jobs.is_empty() {
+        let b = ResourceBudget::detect();
+        if let Some(mut parser) = load_scene_parse_model(cfg, &b)? {
+            for idx in need_scene_jobs {
+                let j = &jobs[idx];
+                let needed = collect_needed_regions(&j.recipe.regions);
+                let rgb = load_oriented_rgb(&j.src)?;
+                ensure_scene_parse_cached(&rgb, &j.hash, &needed, &cache, parser.as_mut(), b.scene_parse_max_dim)?;
+            }
+        }
+    }
+
+    // Pass 4: Face/part parsing model ONLY (drops session before rendering!).
+    let need_face_jobs: Vec<usize> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, j)| needs_face_parse(&collect_needed_regions(&j.recipe.regions)))
+        .map(|(i, _)| i)
+        .collect();
+    if !need_face_jobs.is_empty() {
+        let b = ResourceBudget::detect();
+        if let Some(mut parser) = load_face_parse_model(cfg, &b)? {
+            for idx in need_face_jobs {
+                let j = &jobs[idx];
+                let needed = collect_needed_regions(&j.recipe.regions);
+                let rgb = load_oriented_rgb(&j.src)?;
+                let matte = matting_id
+                    .and_then(|mid| cache.load_map(&j.hash, "matte", mid))
+                    .map(|(w, h, d)| GrayMap::new(w, h, d));
+                ensure_face_parse_cached(&rgb, &j.hash, &needed, matte.as_ref(), &cache, parser.as_mut())?;
+            }
+        }
+    }
+
+    // Pass 5: Zero ONNX models in RAM — render, stream-composite, apply regions, and export!
+    let scene_parse_id = cfg.find_installed_model(ModelSlot::SceneParse).map(|s| s.id);
+    let face_parse_id = cfg.find_installed_model(ModelSlot::FaceParse).map(|s| s.id);
+    let mut errs = Vec::new();
+    for j in &jobs {
+        if let Err(err) = render_cached_job(
+            &j.src,
+            &j.out_path,
+            &j.hash,
+            &j.stats,
+            &j.recipe,
+            &j.match_note,
             &backend,
             &cache,
-            matting.as_ref(),
-            depth.as_ref(),
-            scene_model.as_ref(),
-            scene_parser.as_ref(),
-            face_parser.as_ref(),
+            matting_id,
+            depth_id,
+            scene_parse_id,
+            face_parse_id,
             save_grade,
             debug,
             no_blur,
             quality,
-        )?;
+        ) {
+            errs.push(format!("{}: {err:#}", j.src.display()));
+        }
     }
-
+    if !errs.is_empty() {
+        for e in &errs {
+            eprintln!("[error] {e}");
+        }
+        bail!("{} file(s) failed during batch apply", errs.len());
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_single(
+fn render_cached_job(
     src_path: &Path,
-    out_target: &Path,
-    target_is_dir: bool,
-    single_recipe: Option<&Recipe>,
-    auto_recipes: Option<&[(String, Recipe)]>,
+    out_path: &Path,
+    src_hash: &str,
+    stats: &SceneStats,
+    recipe: &Recipe,
+    match_note: &str,
     backend: &ArtCraftBackend,
     cache: &DiskCache,
-    matting: Option<&Arc<Mutex<Box<dyn dynfilm::perceive::MattingModel>>>>,
-    depth: Option<&Arc<Mutex<Box<dyn dynfilm::perceive::DepthModel>>>>,
-    scene_model: Option<&Arc<Mutex<Box<dyn dynfilm::perceive::SceneModel>>>>,
-    scene_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
-    face_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
+    matting_id: Option<&str>,
+    depth_id: Option<&str>,
+    scene_parse_id: Option<&str>,
+    face_parse_id: Option<&str>,
     save_grade: bool,
     debug: bool,
     no_blur: bool,
     quality: u8,
 ) -> Result<()> {
+    let live_budget = ResourceBudget::detect();
+    if let Some(warn) = live_budget.image_warning(stats.width, stats.height) {
+        eprintln!("[resources] {}: {warn}", src_path.display());
+    }
+
     let rgb = load_oriented_rgb(src_path)?;
-    let stats = analyze_image(&rgb);
 
-    let (recipe, match_note) = if let Some(r) = single_recipe {
-        (r.clone(), "explicit".to_string())
-    } else if let Some(recipes) = auto_recipes {
-        let emb = match scene_model {
-            Some(m) => m.lock().unwrap().embed(&rgb).ok(),
-            None => None,
-        };
-        select_auto_recipe(recipes, &stats, emb.as_deref())
+    let refined_matte = if no_blur {
+        None
     } else {
-        (Recipe::default(), "default".to_string())
+        matting_id
+            .and_then(|mid| cache.load_map(src_hash, "matte", mid))
+            .map(|(w, h, data)| {
+                let raw = GrayMap::new(w, h, data);
+                let guide = downscale_rgb(&rgb, 1024);
+                let small_m = raw.resize_bilinear(guide.width(), guide.height());
+                let cleaned = cleanup_matte_morphology(&small_m, 0.002, 0.004);
+                let gf = guided_filter_color(&guide, &cleaned, 3, 5e-4);
+                let mut blended = Vec::with_capacity(gf.data.len());
+                for (&r, &g) in cleaned.data.iter().zip(gf.data.iter()) {
+                    let edge_w = (4.0 * r * (1.0 - r)).clamp(0.0, 1.0);
+                    blended.push((r * (1.0 - 0.55 * edge_w) + g * (0.55 * edge_w)).clamp(0.0, 1.0));
+                }
+                GrayMap::new(gf.width, gf.height, blended)
+            })
     };
 
-    let out_path = if target_is_dir || out_target.is_dir() {
-        derive_output_path(src_path, &recipe.name, Some(out_target))
+    let depth_map = if no_blur || refined_matte.is_none() {
+        None
     } else {
-        out_target.to_path_buf()
+        depth_id
+            .and_then(|did| cache.load_map(src_hash, "depth", did))
+            .map(|(w, h, data)| GrayMap::new(w, h, data))
     };
-
-    ensure_not_overwriting_source(src_path, &out_path)?;
-
-    let src_hash = sha256_file(src_path)?;
-
-    // Optional matting + caching (kept at compact working resolution <= 1024 px long edge!)
-    let matte_map: Option<GrayMap> = if no_blur || matting.is_none() {
-        None
-    } else if let Some(m_arc) = matting {
-        let model_id = m_arc.lock().unwrap().id().to_string();
-        if let Some((w, h, data)) = cache.load_map(&src_hash, "matte", &model_id) {
-            Some(GrayMap::new(w, h, data))
-        } else {
-            let work = downscale_rgb(&rgb, 1024);
-            let raw = m_arc.lock().unwrap().predict_matte(&work)?;
-            let _ = cache.save_map(&src_hash, "matte", &model_id, raw.width, raw.height, &raw.data);
-            Some(raw)
-        }
-    } else {
-        None
-    };
-
-    // Optional depth + caching (kept at compact working resolution <= 768 px long edge!)
-    let depth_map: Option<GrayMap> = if no_blur || depth.is_none() || matte_map.is_none() {
-        None
-    } else if let Some(d_arc) = depth {
-        let model_id = d_arc.lock().unwrap().id().to_string();
-        if let Some((w, h, data)) = cache.load_map(&src_hash, "depth", &model_id) {
-            Some(GrayMap::new(w, h, data))
-        } else {
-            let work = downscale_rgb(&rgb, 768);
-            let raw = d_arc.lock().unwrap().predict_depth(&work)?;
-            let _ = cache.save_map(&src_hash, "depth", &model_id, raw.width, raw.height, &raw.data);
-            Some(raw)
-        }
-    } else {
-        None
-    };
-
-    // Refine matte lightly via integral-image color Guided Filter at compact guide resolution.
-    let refined_matte = matte_map.map(|raw| {
-        let guide = downscale_rgb(&rgb, 1024);
-        let small_m = raw.resize_bilinear(guide.width(), guide.height());
-        let cleaned = cleanup_matte_morphology(&small_m, 0.002, 0.004);
-        let radius = 3usize;
-        let gf = guided_filter_color(&guide, &cleaned, radius, 5e-4);
-        let mut blended = Vec::with_capacity(gf.data.len());
-        for (&r, &g) in cleaned.data.iter().zip(gf.data.iter()) {
-            let edge_w = (4.0 * r * (1.0 - r)).clamp(0.0, 1.0);
-            blended.push((r * (1.0 - 0.55 * edge_w) + g * (0.55 * edge_w)).clamp(0.0, 1.0));
-        }
-        GrayMap::new(gf.width, gf.height, blended)
-    });
 
     let matte_stats = refined_matte.as_ref().map(|m| MatteStats {
         subject_fraction: m.subject_fraction(0.5),
@@ -531,13 +581,21 @@ fn process_single(
         }
     });
 
-    let plan: ResolvedPlan = solve(
-        &recipe,
-        &stats,
+    let mut plan: ResolvedPlan = solve(
+        recipe,
+        stats,
         matte_stats.as_ref(),
         depth_stats.as_ref(),
         no_blur,
     );
+    if plan.lens_blur.use_depth_bands && !live_budget.allow_depth_bands(stats.width, stats.height) {
+        plan.lens_blur.use_depth_bands = false;
+        eprintln!(
+            "[resources] {}: switched to single-band bokeh (free RAM: {} MiB)",
+            src_path.display(),
+            live_budget.available_ram_mb
+        );
+    }
 
     if save_grade {
         let grade_path = out_path.with_extension("lightcraft.json");
@@ -547,18 +605,20 @@ fn process_single(
         )?;
     }
 
-    // Precompute compact region masks BEFORE dropping the full-res source buffer.
+    // Build compact region masks from cached parse maps (no ONNX session needed here!)
     let needed_regions = collect_needed_regions(&recipe.regions);
     let region_masks = if !needed_regions.is_empty() {
         Some(build_region_masks(
             &rgb,
-            &src_hash,
+            src_hash,
             &needed_regions,
             refined_matte.as_ref(),
             depth_map.as_ref(),
             cache,
-            scene_parser,
-            face_parser,
+            scene_parse_id,
+            face_parse_id,
+            None,
+            None,
         )?)
     } else {
         None
@@ -575,6 +635,7 @@ fn process_single(
     backend.render_grade(src_path, &graded_png, &plan.lightcraft_settings)?;
 
     let mut final_f32 = F32Image::load_linear(&graded_png)?;
+    let _ = fs::remove_file(&graded_png);
     let mut anti_halo_debug: Option<RgbImage> = None;
 
     if plan.lens_blur.enabled
@@ -594,30 +655,28 @@ fn process_single(
         }
         drop(plate_rgb);
 
-        if plan.lens_blur.use_depth_bands && depth_map.is_some() {
-            let p_near = tmp_dir.path().join("blur_near.png");
-            let p_mid = tmp_dir.path().join("blur_mid.png");
-            let p_far = tmp_dir.path().join("blur_far.png");
-            backend.render_lens_blur(&plate_path, &p_near, &plan.lens_blur, plan.lens_blur.radius * 0.35)?;
-            backend.render_lens_blur(&plate_path, &p_mid, &plan.lens_blur, plan.lens_blur.radius * 0.70)?;
-            backend.render_lens_blur(&plate_path, &p_far, &plan.lens_blur, plan.lens_blur.radius)?;
-
-            let bg_near = F32Image::load_linear(&p_near)?;
-            let bg_mid = F32Image::load_linear(&p_mid)?;
-            let bg_far = F32Image::load_linear(&p_far)?;
-            final_f32 = composite_subject_over_bg(
-                &final_f32,
-                &bg_near,
-                Some(&bg_mid),
-                Some(&bg_far),
-                m,
-                depth_map.as_ref(),
-                &plan.separation,
-            );
+        if plan.lens_blur.use_depth_bands
+            && let Some(ref dm) = depth_map
+        {
+            // Stream one blurred band at a time directly into `final_f32` (3x less peak RAM).
+            premultiply_fg(&mut final_f32, m);
+            let radii = [
+                plan.lens_blur.radius * 0.35,
+                plan.lens_blur.radius * 0.70,
+                plan.lens_blur.radius,
+            ];
+            for (band_idx, r) in radii.into_iter().enumerate() {
+                let bp = tmp_dir.path().join(format!("blur_{band_idx}.png"));
+                backend.render_lens_blur(&plate_path, &bp, &plan.lens_blur, r)?;
+                let band_img = F32Image::load_linear(&bp)?;
+                let _ = fs::remove_file(&bp);
+                accumulate_depth_band(&mut final_f32, &band_img, band_idx, m, dm, &plan.separation);
+            }
         } else {
             let p_blur = tmp_dir.path().join("blur_uniform.png");
             backend.render_lens_blur(&plate_path, &p_blur, &plan.lens_blur, plan.lens_blur.radius)?;
             let bg = F32Image::load_linear(&p_blur)?;
+            let _ = fs::remove_file(&p_blur);
             final_f32 = composite_subject_over_bg(
                 &final_f32,
                 &bg,
@@ -636,9 +695,9 @@ fn process_single(
         region_report = apply_region_adjustments(&mut final_f32, &recipe.regions, masks);
     }
 
-    final_f32.save_with_format(&out_path, quality)?;
+    final_f32.save_with_format(out_path, quality)?;
 
-    let warnings = collect_warnings(&stats, refined_matte.as_ref(), &plan);
+    let warnings = collect_warnings(stats, refined_matte.as_ref(), &plan);
     for w in &warnings {
         eprintln!("[qa] {}: {w}", src_path.display());
     }
@@ -686,8 +745,8 @@ fn resolve_recipe(
         Ok((Recipe::load(p)?, format!("file: {}", p.display())))
     } else if let Some(dir) = auto_scene_dir {
         let recipes = load_recipe_dir(dir)?;
-        let emb = load_scene_model(cfg)?
-            .and_then(|mut m| m.embed(rgb).ok());
+        let budget = ResourceBudget::detect();
+        let emb = load_scene_model(cfg, &budget)?.and_then(|mut m| m.embed(rgb).ok());
         Ok(select_auto_recipe(&recipes, stats, emb.as_deref()))
     } else {
         Ok((Recipe::default(), "default".to_string()))
