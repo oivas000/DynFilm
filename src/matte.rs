@@ -256,7 +256,25 @@ pub fn cleanup_matte_morphology(matte: &GrayMap, min_island_frac: f32, max_hole_
         }
     }
 
-    GrayMap::new(matte.width, matte.height, out)
+    // Soften any hard binary transition introduced by hole-fill / island-removal
+    // without touching smooth original matte pixels.
+    let mut softened = out.clone();
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let i = y * w + x;
+            if (out[i] - matte.data[i]).abs() > 0.25 {
+                let mut sum = out[i];
+                let mut cnt = 1.0f32;
+                for (nx, ny) in neighbors(x, y, w, h) {
+                    sum += out[ny * w + nx];
+                    cnt += 1.0;
+                }
+                softened[i] = sum / cnt;
+            }
+        }
+    }
+
+    GrayMap::new(matte.width, matte.height, softened)
 }
 
 /// Builds an anti-halo background plate using multi-scale masked pull-fill inpainting

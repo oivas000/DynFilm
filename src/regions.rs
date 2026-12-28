@@ -536,10 +536,27 @@ fn resolve_single_mask(
             }
             Some(GrayMap::new(w, h, data))
         }
-        "foliage" | "greenery" | "trees" | "plants" | "grass" => raw
-            .get("foliage")
-            .cloned()
-            .or_else(|| Some(heuristic_foliage_mask(src_rgb))),
+        "foliage" | "greenery" | "trees" | "plants" | "grass" => {
+            let mask = raw
+                .get("foliage")
+                .cloned()
+                .unwrap_or_else(|| heuristic_foliage_mask(src_rgb));
+            // Guard semantic foliage against false positives on warm/yellow objects (e.g. teeth, skin, tan walls).
+            let mut data = mask.data;
+            for (i, px) in src_rgb.pixels().enumerate() {
+                if data[i] < 0.02 {
+                    continue;
+                }
+                let (hue, _sat, _val) = rgb_to_hsv(
+                    px[0] as f32 / 255.0,
+                    px[1] as f32 / 255.0,
+                    px[2] as f32 / 255.0,
+                );
+                let green_guard = smoothstep(50.0, 68.0, hue) * (1.0 - smoothstep(160.0, 182.0, hue));
+                data[i] = (data[i] * green_guard).clamp(0.0, 1.0);
+            }
+            Some(GrayMap::new(w, h, data))
+        }
         "water" => raw
             .get("water")
             .cloned()
@@ -1057,6 +1074,18 @@ mod tests {
         // Masked pixel gets brighter & cooler (higher B/R ratio); unmasked pixel unchanged.
         assert!(img.data[0][2] > img.data[1][2]);
         assert!((img.data[1][0] - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn foliage_guard_rejects_yellow_teeth_and_keeps_green_leaves() {
+        let mut img = RgbImage::new(2, 1);
+        img.put_pixel(0, 0, Rgb([215, 178, 100])); // yellow tooth
+        img.put_pixel(1, 0, Rgb([65, 140, 48]));   // green leaf
+        let mut raw = BTreeMap::new();
+        raw.insert("foliage".to_string(), GrayMap::new(2, 1, vec![0.95, 0.95]));
+        let m = resolve_single_mask("foliage", &img, None, None, &raw).unwrap();
+        assert!(m.data[0] < 0.05, "yellow tooth must not be foliage, got {}", m.data[0]);
+        assert!(m.data[1] > 0.9, "green leaf must stay foliage, got {}", m.data[1]);
     }
 
     #[test]

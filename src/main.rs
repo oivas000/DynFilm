@@ -559,7 +559,7 @@ fn render_cached_job(
                 let raw = GrayMap::new(w, h, data);
                 let guide = downscale_rgb(&rgb, 1024);
                 let small_m = raw.resize_bilinear(guide.width(), guide.height());
-                let cleaned = cleanup_matte_morphology(&small_m, 0.002, 0.004);
+                let cleaned = cleanup_matte_morphology(&small_m, 0.001, 0.0004);
                 let gf = guided_filter_color(&guide, &cleaned, 3, 5e-4);
                 let mut blended = Vec::with_capacity(gf.data.len());
                 for (&r, &g) in cleaned.data.iter().zip(gf.data.iter()) {
