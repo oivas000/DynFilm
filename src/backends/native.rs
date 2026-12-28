@@ -201,10 +201,12 @@ pub fn grade_image_in_memory(src_rgb: &RgbImage, settings: &Value) -> F32Image {
                 bs = ((ml + (bs - ml) * sm) * lm).clamp(0.0, 1.0);
             }
 
-            // Split toning (shadow/highlight tint wheels)
+            // Split toning (shadow/highlight tint wheels; fade out near pure black to avoid blue/color specks)
             let pl = rgb_luma(rs, gs, bs);
             if sh_sat > 1e-4 || sh_lum.abs() > 1e-4 {
-                let sw = (1.0 - pl).powi(2);
+                let toe = ((pl - 0.02) / 0.12).clamp(0.0, 1.0);
+                let toe_smooth = toe * toe * (3.0 - 2.0 * toe);
+                let sw = (1.0 - pl).powi(2) * toe_smooth;
                 let t = sh_sat * 0.32 * sw;
                 rs = (rs + (sh_r - 0.5) * t + sh_lum * 0.08 * sw).clamp(0.0, 1.0);
                 gs = (gs + (sh_g - 0.5) * t + sh_lum * 0.08 * sw).clamp(0.0, 1.0);

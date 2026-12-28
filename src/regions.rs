@@ -596,7 +596,27 @@ fn resolve_single_mask(
                 let mut data = sf.data.clone();
                 if let Some(nk) = raw.get("neck") {
                     for (d, &nv) in data.iter_mut().zip(nk.data.iter()) {
-                        *d = (*d + nv).clamp(0.0, 1.0);
+                        *d = (*d).max(nv).clamp(0.0, 1.0);
+                    }
+                }
+                // `face-parsing-b5` only segments face/ears/neck, NOT arms/hands/shoulders.
+                // Union with YCbCr skin detection inside the subject (excluding clothing, hair,
+                // lips, and teeth) so exposed arms/hands grade consistently with the face.
+                if let Some(m) = matte {
+                    let body_skin = heuristic_skin_mask(src_rgb, Some(m));
+                    for i in 0..n {
+                        let non_skin_part = [
+                            raw.get("clothing"),
+                            raw.get("hair"),
+                            raw.get("lips"),
+                            raw.get("mouth"),
+                            raw.get("hat"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .fold(0.0f32, |acc, pm| acc.max(pm.data[i]));
+                        let extra = body_skin.data[i] * (1.0 - non_skin_part).clamp(0.0, 1.0);
+                        data[i] = data[i].max(extra).clamp(0.0, 1.0);
                     }
                 }
                 Some(GrayMap::new(w, h, data))
@@ -694,8 +714,10 @@ fn heuristic_skin_mask(src_rgb: &RgbImage, matte: Option<&GrayMap>) -> GrayMap {
             let y = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
             let dc = ((cb - 105.0) / 22.0).powi(2) + ((cr - 150.0) / 20.0).powi(2);
             let prob = if y > 40.0 { (-0.5 * dc).exp() } else { 0.0 };
+            // Push confident skin tones cleanly to 1.0 so desaturation leaves no warm/yellow remnant.
+            let sharp_prob = smoothstep(0.18, 0.55, prob);
             let m = matte.map(|mm| mm.data[i].clamp(0.0, 1.0)).unwrap_or(1.0);
-            (prob * m).clamp(0.0, 1.0)
+            (sharp_prob * m).clamp(0.0, 1.0)
         })
         .collect();
     GrayMap::new(w, h, data)
