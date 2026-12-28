@@ -8,4 +8,5 @@ pub mod matte;
 pub mod perceive;
 pub mod qa;
 pub mod recipe;
+pub mod regions;
 pub mod solver;

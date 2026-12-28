@@ -3,6 +3,7 @@ use crate::config::{AppConfig, MODEL_REGISTRY, ModelSlot, ModelSpec};
 use crate::matte::GrayMap;
 use anyhow::{Context, Result, bail};
 use image::RgbImage;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -20,6 +21,18 @@ pub trait DepthModel: Send + Sync {
 pub trait SceneModel: Send + Sync {
     fn id(&self) -> &str;
     fn embed(&mut self, img: &RgbImage) -> Result<Vec<f32>>;
+}
+
+/// Multi-class semantic/part segmentation model returning softmax probabilities grouped by key.
+pub trait ParseModel: Send + Sync {
+    fn id(&self) -> &str;
+    /// Predicts `[0.0, 1.0]` probability maps for each `(group_key, class_ids)` pair,
+    /// resized to `img`'s dimensions.
+    fn predict_groups(
+        &mut self,
+        img: &RgbImage,
+        groups: &[(&str, &[usize])],
+    ) -> Result<BTreeMap<String, GrayMap>>;
 }
 
 pub fn load_matting_model(cfg: &AppConfig) -> Result<Option<Box<dyn MattingModel>>> {
@@ -44,6 +57,22 @@ pub fn load_scene_model(cfg: &AppConfig) -> Result<Option<Box<dyn SceneModel>>> 
     };
     let path = cfg.model_path(spec);
     build_onnx_scene(spec, &path).map(Some)
+}
+
+pub fn load_scene_parse_model(cfg: &AppConfig) -> Result<Option<Box<dyn ParseModel>>> {
+    let Some(spec) = cfg.find_installed_model(ModelSlot::SceneParse) else {
+        return Ok(None);
+    };
+    let path = cfg.model_path(spec);
+    build_onnx_parse(spec, &path).map(Some)
+}
+
+pub fn load_face_parse_model(cfg: &AppConfig) -> Result<Option<Box<dyn ParseModel>>> {
+    let Some(spec) = cfg.find_installed_model(ModelSlot::FaceParse) else {
+        return Ok(None);
+    };
+    let path = cfg.model_path(spec);
+    build_onnx_parse(spec, &path).map(Some)
 }
 
 pub fn print_model_status(cfg: &AppConfig) {
@@ -332,6 +361,96 @@ mod onnx_impl {
         }
     }
 
+    pub struct OnnxParseRunner {
+        id: String,
+        input_size: u32,
+        session: Session,
+    }
+
+    impl OnnxParseRunner {
+        pub fn open(spec: &ModelSpec, path: &Path) -> Result<Self> {
+            let session = build_session(path)?;
+            Ok(Self {
+                id: spec.id.to_string(),
+                input_size: spec.input_size,
+                session,
+            })
+        }
+    }
+
+    impl ParseModel for OnnxParseRunner {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn predict_groups(
+            &mut self,
+            img: &RgbImage,
+            groups: &[(&str, &[usize])],
+        ) -> Result<BTreeMap<String, GrayMap>> {
+            let (orig_w, orig_h) = img.dimensions();
+            let s = self.input_size;
+            let resized = image::imageops::resize(img, s, s, image::imageops::FilterType::Triangle);
+            let input_data = imagenet_nchw(&resized);
+            let input_tensor = Tensor::from_array(([1usize, 3, s as usize, s as usize], input_data))
+                .map_err(|e| anyhow::anyhow!("failed to create ONNX parse input tensor: {e}"))?;
+            let outputs = self
+                .session
+                .run(ort::inputs![input_tensor])
+                .map_err(|e| anyhow::anyhow!("ONNX parse inference failed: {e}"))?;
+            let (shape, raw) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow::anyhow!("ONNX parse output is not float32 tensor: {e}"))?;
+
+            let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+            let (classes, out_h, out_w) = match dims.as_slice() {
+                [_, c, h, w] => (*c, *h, *w),
+                _ => bail!("unexpected ONNX parse logits shape: {dims:?}"),
+            };
+            let plane = out_h * out_w;
+            if raw.len() < classes * plane {
+                bail!("ONNX parse output buffer shorter than logits dimensions");
+            }
+
+            // Compute softmax per spatial pixel and accumulate requested class groups.
+            let mut group_bufs: Vec<Vec<f32>> =
+                groups.iter().map(|_| vec![0.0f32; plane]).collect();
+            let mut exps = vec![0.0f32; classes];
+            for p in 0..plane {
+                let mut max_v = f32::NEG_INFINITY;
+                for c in 0..classes {
+                    let v = raw[c * plane + p];
+                    if v > max_v {
+                        max_v = v;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for c in 0..classes {
+                    let e = (raw[c * plane + p] - max_v).exp();
+                    exps[c] = e;
+                    sum += e;
+                }
+                let inv = if sum > 1e-8 { 1.0 / sum } else { 0.0 };
+                for (gi, &(_, class_ids)) in groups.iter().enumerate() {
+                    let mut acc = 0.0f32;
+                    for &cid in class_ids {
+                        if cid < classes {
+                            acc += exps[cid] * inv;
+                        }
+                    }
+                    group_bufs[gi][p] = acc.clamp(0.0, 1.0);
+                }
+            }
+
+            let mut out = BTreeMap::new();
+            for ((key, _), buf) in groups.iter().zip(group_bufs.into_iter()) {
+                let map = GrayMap::new(out_w as u32, out_h as u32, buf);
+                out.insert((*key).to_string(), map.resize_bilinear(orig_w, orig_h));
+            }
+            Ok(out)
+        }
+    }
+
     fn imagenet_nchw(img: &RgbImage) -> Vec<f32> {
         let (w, h) = (img.width() as usize, img.height() as usize);
         let plane = w * h;
@@ -370,6 +489,11 @@ fn build_onnx_scene(spec: &ModelSpec, path: &Path) -> Result<Box<dyn SceneModel>
     Ok(Box::new(onnx_impl::OnnxSceneRunner::open(spec, path)?))
 }
 
+#[cfg(feature = "onnx")]
+fn build_onnx_parse(spec: &ModelSpec, path: &Path) -> Result<Box<dyn ParseModel>> {
+    Ok(Box::new(onnx_impl::OnnxParseRunner::open(spec, path)?))
+}
+
 #[cfg(not(feature = "onnx"))]
 fn build_onnx_matting(spec: &ModelSpec, _path: &Path) -> Result<Box<dyn MattingModel>> {
     bail!(
@@ -388,6 +512,14 @@ fn build_onnx_depth(spec: &ModelSpec, _path: &Path) -> Result<Box<dyn DepthModel
 
 #[cfg(not(feature = "onnx"))]
 fn build_onnx_scene(spec: &ModelSpec, _path: &Path) -> Result<Box<dyn SceneModel>> {
+    bail!(
+        "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
+        spec.id
+    )
+}
+
+#[cfg(not(feature = "onnx"))]
+fn build_onnx_parse(spec: &ModelSpec, _path: &Path) -> Result<Box<dyn ParseModel>> {
     bail!(
         "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
         spec.id

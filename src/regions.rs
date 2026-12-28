@@ -1,0 +1,881 @@
+use crate::analyze::{linear_to_srgb, rgb_luma};
+use crate::cache::DiskCache;
+use crate::composite::F32Image;
+use crate::matte::GrayMap;
+use crate::perceive::ParseModel;
+use crate::recipe::RegionRule;
+use anyhow::Result;
+use image::RgbImage;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+/// Deterministic priority order so overlapping regions compose predictably
+/// (environment first, tonal masks next, subject/portrait details last).
+pub const REGION_PRIORITY: &[(&str, &str)] = &[
+    // Scene / environment
+    ("background", "Everything outside the main subject matte"),
+    ("far_bg", "Distant background weighted by depth map"),
+    ("near_bg", "Closer background weighted by depth map"),
+    ("sky", "Day, twilight, or night sky (ADE20K class 2 + fallback)"),
+    ("night_sky", "Dark sky region (sky weighted by low luminance)"),
+    ("clouds", "Bright low-saturation cloud areas inside the sky"),
+    ("water", "Water, sea, river, lake, pool, waterfall"),
+    ("foliage", "Trees, grass, plants, flowers, palms, fields"),
+    ("mountain", "Mountains, hills, large rock formations"),
+    ("sand", "Sand, beach, desert ground"),
+    ("ground", "Roads, sidewalks, paths, earth, dirt tracks"),
+    ("buildings", "Buildings, houses, skyscrapers, towers, bridges"),
+    ("vehicles", "Cars, buses, trucks, vans, boats, ships, bikes, planes"),
+    ("animals", "Animals and pets"),
+    ("food", "Food items"),
+    ("lights", "Lamps, streetlights, traffic lights, glowing fixtures"),
+    // Tonal / color math masks
+    ("shadows", "Low-luminance shadow tones"),
+    ("midtones", "Mid-luminance tones"),
+    ("highlights", "High-luminance highlight tones"),
+    ("hotspots", "Very bright specular lamps, windows, or glares"),
+    ("whites", "Near-neutral bright whites and yellow-tinted creams"),
+    // Subject / portrait parts
+    ("subject", "Main foreground subject matte"),
+    ("clothing", "Apparel/clothing parsed on the subject"),
+    ("hat", "Hats/headwear"),
+    ("hair", "Hair strands"),
+    ("neck", "Neck area"),
+    ("face", "Head/face skin, nose, brows, eyes, lips, and mouth"),
+    ("skin", "Exposed skin (face, nose, ears, neck, or YCbCr fallback)"),
+    ("eyebrows", "Left and right eyebrows"),
+    ("eyes", "Left and right eyes"),
+    ("lips", "Upper and lower lips"),
+    ("mouth", "Inner mouth opening"),
+    ("teeth", "Bright low-saturation teeth pixels inside the inner mouth"),
+];
+
+/// ADE20K 150-class groupings for SegFormer-B5/B3.
+const ADE_GROUPS: &[(&str, &[usize])] = &[
+    ("sky", &[2]),
+    ("water", &[21, 26, 60, 109, 113, 128]),
+    ("foliage", &[4, 9, 17, 29, 66, 72]),
+    ("mountain", &[16, 34, 68]),
+    ("sand", &[46]),
+    ("ground", &[6, 11, 13, 52, 91]),
+    ("buildings", &[1, 25, 48, 61, 84]),
+    ("vehicles", &[20, 76, 80, 83, 90, 102, 103, 116, 127]),
+    ("animals", &[126]),
+    ("food", &[120]),
+    ("lights", &[36, 82, 87, 136]),
+];
+
+/// CelebAMask-HQ 19-class groupings for SegFormer-B5 face parsing.
+const FACE_GROUPS: &[(&str, &[usize])] = &[
+    ("skin_face", &[1, 2, 8, 9]),
+    ("neck", &[17]),
+    ("eyebrows", &[6, 7]),
+    ("eyes", &[4, 5]),
+    ("lips", &[11, 12]),
+    ("mouth", &[10]),
+    ("hair", &[13]),
+    ("hat", &[14]),
+    ("clothing", &[18]),
+];
+
+const SCENE_NEEDS: &[&str] = &[
+    "sky",
+    "night_sky",
+    "clouds",
+    "water",
+    "foliage",
+    "mountain",
+    "sand",
+    "ground",
+    "buildings",
+    "vehicles",
+    "animals",
+    "food",
+    "lights",
+];
+
+const FACE_NEEDS: &[&str] = &[
+    "face",
+    "skin",
+    "neck",
+    "eyebrows",
+    "eyes",
+    "lips",
+    "mouth",
+    "teeth",
+    "hair",
+    "hat",
+    "clothing",
+];
+
+pub fn priority_index(key: &str) -> usize {
+    REGION_PRIORITY
+        .iter()
+        .position(|(k, _)| *k == key)
+        .unwrap_or(REGION_PRIORITY.len())
+}
+
+pub fn print_supported_regions() {
+    println!("{:<14} {}", "REGION", "DESCRIPTION");
+    for (k, desc) in REGION_PRIORITY {
+        println!("{:<14} {}", k, desc);
+    }
+}
+
+/// Collects every region key referenced directly or via `intersect`/`exclude`.
+pub fn collect_needed_regions(rules: &BTreeMap<String, RegionRule>) -> BTreeSet<String> {
+    let mut needed = BTreeSet::new();
+    for (k, r) in rules {
+        if r.is_noop() {
+            continue;
+        }
+        needed.insert(k.clone());
+        if let Some(ref inter) = r.intersect {
+            needed.insert(inter.clone());
+        }
+        if let Some(ref excl) = r.exclude {
+            needed.insert(excl.clone());
+        }
+    }
+    needed
+}
+
+pub fn needs_scene_parse(needed: &BTreeSet<String>) -> bool {
+    needed.iter().any(|k| SCENE_NEEDS.contains(&k.as_str()))
+}
+
+pub fn needs_face_parse(needed: &BTreeSet<String>) -> bool {
+    needed.iter().any(|k| FACE_NEEDS.contains(&k.as_str()))
+}
+
+/// Builds all needed region masks at full resolution using ONNX parsers (cached when possible)
+/// with deterministic pure-Rust fallbacks for missing models or derived regions (`night_sky`, `teeth`, etc.).
+#[allow(clippy::too_many_arguments)]
+pub fn build_region_masks(
+    src_rgb: &RgbImage,
+    src_hash: &str,
+    needed: &BTreeSet<String>,
+    matte: Option<&GrayMap>,
+    depth: Option<&GrayMap>,
+    cache: &DiskCache,
+    scene_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
+    face_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
+) -> Result<BTreeMap<String, GrayMap>> {
+    let (w, h) = src_rgb.dimensions();
+    let mut raw: BTreeMap<String, GrayMap> = BTreeMap::new();
+
+    // 1. Scene parsing (ADE20K SegFormer)
+    if needs_scene_parse(needed)
+        && let Some(parser_arc) = scene_parser
+    {
+        let model_id = parser_arc.lock().unwrap().id().to_string();
+        let active_groups: Vec<(&str, &[usize])> = ADE_GROUPS
+            .iter()
+            .copied()
+            .filter(|(k, _)| {
+                needed.contains(*k)
+                    || (*k == "sky" && (needed.contains("night_sky") || needed.contains("clouds")))
+            })
+            .collect();
+        let mut missing = Vec::new();
+        for &(k, ids) in &active_groups {
+            let cache_kind = format!("seg_{k}");
+            if let Some((cw, ch, data)) = cache.load_map(src_hash, &cache_kind, &model_id) {
+                raw.insert(k.to_string(), GrayMap::new(cw, ch, data).resize_bilinear(w, h));
+            } else {
+                missing.push((k, ids));
+            }
+        }
+        if !missing.is_empty() {
+            let work = crate::analyze::downscale_rgb(src_rgb, 640);
+            let predicted = parser_arc.lock().unwrap().predict_groups(&work, &missing)?;
+            for (k, map) in predicted {
+                let cache_kind = format!("seg_{k}");
+                let _ = cache.save_map(src_hash, &cache_kind, &model_id, map.width, map.height, &map.data);
+                raw.insert(k, map.resize_bilinear(w, h));
+            }
+        }
+    }
+
+    // 2. Face / human parsing (SegFormer-B5) on a tight head/upper-subject crop for sharp teeth/eyes/lips!
+    if needs_face_parse(needed)
+        && let Some(parser_arc) = face_parser
+    {
+        let model_id = parser_arc.lock().unwrap().id().to_string();
+        let cache_key_suffix = if matte.is_some() {
+            format!("{model_id}_crop")
+        } else {
+            model_id.clone()
+        };
+        let mut missing = Vec::new();
+        for &(k, ids) in FACE_GROUPS {
+            let cache_kind = format!("face_{k}");
+            if let Some((cw, ch, data)) = cache.load_map(src_hash, &cache_kind, &cache_key_suffix) {
+                raw.insert(k.to_string(), GrayMap::new(cw, ch, data).resize_bilinear(w, h));
+            } else {
+                missing.push((k, ids));
+            }
+        }
+        if !missing.is_empty() {
+            let (x0, y0, cw, ch) = compute_head_crop_box(w, h, matte);
+            let crop_rgb = image::imageops::crop_imm(src_rgb, x0, y0, cw, ch).to_image();
+            let predicted = parser_arc.lock().unwrap().predict_groups(&crop_rgb, &missing)?;
+            for (k, crop_map) in predicted {
+                let mut full = vec![0.0f32; w as usize * h as usize];
+                let resized = crop_map.resize_bilinear(cw, ch);
+                for cy in 0..ch {
+                    let dy = (y0 + cy) as usize;
+                    for cx in 0..cw {
+                        let dx = (x0 + cx) as usize;
+                        full[dy * w as usize + dx] = resized.data[cy as usize * cw as usize + cx as usize];
+                    }
+                }
+                let save_w = w.min(512);
+                let save_h = ((h as f32 * save_w as f32 / w as f32).round() as u32).max(1);
+                let full_map = GrayMap::new(w, h, full);
+                let compact = full_map.resize_bilinear(save_w, save_h);
+                let cache_kind = format!("face_{k}");
+                let _ = cache.save_map(
+                    src_hash,
+                    &cache_kind,
+                    &cache_key_suffix,
+                    compact.width,
+                    compact.height,
+                    &compact.data,
+                );
+                raw.insert(k, full_map);
+            }
+        }
+    }
+
+    // 3. Assemble requested masks (combining ONNX probs + deterministic math masks)
+    let mut out: BTreeMap<String, GrayMap> = BTreeMap::new();
+    for key in needed {
+        if let Some(m) = resolve_single_mask(key, src_rgb, matte, depth, &raw) {
+            out.insert(key.clone(), m);
+        }
+    }
+    Ok(out)
+}
+
+fn compute_head_crop_box(w: u32, h: u32, matte: Option<&GrayMap>) -> (u32, u32, u32, u32) {
+    let Some(m) = matte else {
+        return (0, 0, w, h);
+    };
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+    for y in 0..m.height {
+        let row = y as usize * m.width as usize;
+        for x in 0..m.width {
+            if m.data[row + x as usize] > 0.35 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return (0, 0, w, h);
+    }
+    let sx = w as f32 / m.width as f32;
+    let sy = h as f32 / m.height as f32;
+    let bx0 = min_x as f32 * sx;
+    let by0 = min_y as f32 * sy;
+    let bx1 = max_x as f32 * sx;
+    let by1 = max_y as f32 * sy;
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    // Focus on the upper 52% of the subject bbox (head, face, neck, upper torso) padded nicely.
+    let head_h = (bh * 0.52).max(bw * 0.65).min(h as f32);
+    let pad_x = bw * 0.16;
+    let pad_top = head_h * 0.16;
+    let x0 = (bx0 - pad_x).max(0.0) as u32;
+    let y0 = (by0 - pad_top).max(0.0) as u32;
+    let x1 = (bx1 + pad_x).min(w as f32) as u32;
+    let y1 = (by0 + head_h + pad_top).min(h as f32) as u32;
+    let cw = (x1.saturating_sub(x0)).max(64).min(w - x0);
+    let ch = (y1.saturating_sub(y0)).max(64).min(h - y0);
+    // If crop is almost the entire frame, skip cropping.
+    if cw * ch > (w * h * 4) / 5 {
+        return (0, 0, w, h);
+    }
+    (x0, y0, cw, ch)
+}
+
+fn resolve_single_mask(
+    key: &str,
+    src_rgb: &RgbImage,
+    matte: Option<&GrayMap>,
+    depth: Option<&GrayMap>,
+    raw: &BTreeMap<String, GrayMap>,
+) -> Option<GrayMap> {
+    let (w, h) = src_rgb.dimensions();
+    let n = w as usize * h as usize;
+
+    match key {
+        "subject" => matte.cloned(),
+        "background" => matte.map(|m| {
+            GrayMap::new(
+                m.width,
+                m.height,
+                m.data.iter().map(|&v| (1.0 - v).clamp(0.0, 1.0)).collect(),
+            )
+        }),
+        "far_bg" => Some(depth_band_mask(matte, depth, w, h, true)),
+        "near_bg" => Some(depth_band_mask(matte, depth, w, h, false)),
+        "sky" => raw
+            .get("sky")
+            .cloned()
+            .or_else(|| Some(heuristic_sky_mask(src_rgb, matte, depth))),
+        "night_sky" => {
+            let sky = raw
+                .get("sky")
+                .cloned()
+                .unwrap_or_else(|| heuristic_sky_mask(src_rgb, matte, depth));
+            let mut data = vec![0.0f32; n];
+            for (i, px) in src_rgb.pixels().enumerate() {
+                let luma = rgb_luma(px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+                // Smoothly keep dark/night skies and fade out daytime blue skies.
+                let darkness = 1.0 - smoothstep(0.16, 0.42, luma);
+                data[i] = (sky.data[i] * darkness).clamp(0.0, 1.0);
+            }
+            Some(GrayMap::new(w, h, data))
+        }
+        "clouds" => {
+            let sky = raw
+                .get("sky")
+                .cloned()
+                .unwrap_or_else(|| heuristic_sky_mask(src_rgb, matte, depth));
+            let mut data = vec![0.0f32; n];
+            for (i, px) in src_rgb.pixels().enumerate() {
+                let (r, g, b) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+                let luma = rgb_luma(r, g, b);
+                let max_c = r.max(g).max(b);
+                let sat = if max_c > 1e-4 { (max_c - r.min(g).min(b)) / max_c } else { 0.0 };
+                let cloud = smoothstep(0.58, 0.85, luma) * (1.0 - smoothstep(0.10, 0.34, sat));
+                data[i] = (sky.data[i] * cloud).clamp(0.0, 1.0);
+            }
+            Some(GrayMap::new(w, h, data))
+        }
+        "foliage" => raw
+            .get("foliage")
+            .cloned()
+            .or_else(|| Some(heuristic_foliage_mask(src_rgb))),
+        "water" => raw
+            .get("water")
+            .cloned()
+            .or_else(|| Some(heuristic_water_mask(src_rgb))),
+        "mountain" | "sand" | "ground" | "buildings" | "vehicles" | "animals" | "food" => {
+            raw.get(key).cloned()
+        }
+        "lights" => raw
+            .get("lights")
+            .cloned()
+            .or_else(|| Some(luma_mask(src_rgb, 0.84, 0.96, false))),
+        "hotspots" => Some(luma_mask(src_rgb, 0.86, 0.96, false)),
+        "highlights" => Some(luma_mask(src_rgb, 0.62, 0.90, false)),
+        "shadows" => Some(luma_mask(src_rgb, 0.08, 0.38, true)),
+        "midtones" => {
+            let mut data = vec![0.0f32; n];
+            for (i, px) in src_rgb.pixels().enumerate() {
+                let l = rgb_luma(px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+                data[i] = (1.0 - ((l - 0.5) / 0.35).abs()).clamp(0.0, 1.0);
+            }
+            Some(GrayMap::new(w, h, data))
+        }
+        "whites" => {
+            let mut data = vec![0.0f32; n];
+            for (i, px) in src_rgb.pixels().enumerate() {
+                let (r, g, b) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+                let l = rgb_luma(r, g, b);
+                let max_c = r.max(g).max(b);
+                let sat = if max_c > 1e-4 { (max_c - r.min(g).min(b)) / max_c } else { 0.0 };
+                data[i] = (smoothstep(0.58, 0.82, l) * (1.0 - smoothstep(0.14, 0.34, sat)))
+                    .clamp(0.0, 1.0);
+            }
+            Some(GrayMap::new(w, h, data))
+        }
+        "skin" => {
+            if let Some(sf) = raw.get("skin_face") {
+                let mut data = sf.data.clone();
+                if let Some(nk) = raw.get("neck") {
+                    for (d, &nv) in data.iter_mut().zip(nk.data.iter()) {
+                        *d = (*d + nv).clamp(0.0, 1.0);
+                    }
+                }
+                Some(GrayMap::new(w, h, data))
+            } else {
+                Some(heuristic_skin_mask(src_rgb, matte))
+            }
+        }
+        "face" => {
+            let parts = ["skin_face", "eyebrows", "eyes", "lips", "mouth"];
+            if parts.iter().any(|p| raw.contains_key(*p)) {
+                let mut data = vec![0.0f32; n];
+                for p in parts {
+                    if let Some(m) = raw.get(p) {
+                        for (d, &v) in data.iter_mut().zip(m.data.iter()) {
+                            *d = (*d + v).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                Some(GrayMap::new(w, h, data))
+            } else {
+                None
+            }
+        }
+        "neck" | "eyebrows" | "eyes" | "lips" | "mouth" | "hair" | "hat" | "clothing" => {
+            raw.get(key).cloned()
+        }
+        "teeth" => {
+            // Intersect semantic inner-mouth mask with bright non-red pixel check.
+            // Using g/r handles both daylight teeth and yellow/tungsten-lit teeth while
+            // rejecting red gums, tongue, and dark oral-cavity gaps.
+            let mouth = raw.get("mouth")?;
+            let mut data = vec![0.0f32; n];
+            for (i, px) in src_rgb.pixels().enumerate() {
+                let mp = mouth.data[i];
+                if mp < 0.08 {
+                    continue;
+                }
+                let r = px[0] as f32 / 255.0;
+                let g = px[1] as f32 / 255.0;
+                let b = px[2] as f32 / 255.0;
+                let luma = rgb_luma(r, g, b);
+                let g_over_r = g / r.max(1e-3);
+                let bright = smoothstep(0.24, 0.46, luma);
+                let non_red = smoothstep(0.58, 0.76, g_over_r);
+                data[i] = (mp * bright * non_red).clamp(0.0, 1.0);
+            }
+            Some(GrayMap::new(w, h, data))
+        }
+        _ => raw.get(key).cloned(),
+    }
+}
+
+fn depth_band_mask(
+    matte: Option<&GrayMap>,
+    depth: Option<&GrayMap>,
+    w: u32,
+    h: u32,
+    far: bool,
+) -> GrayMap {
+    let mut data = vec![0.0f32; w as usize * h as usize];
+    for i in 0..data.len() {
+        let bg = matte.map(|m| 1.0 - m.data[i].clamp(0.0, 1.0)).unwrap_or(1.0);
+        let d = depth.map(|dm| dm.data[i].clamp(0.0, 1.0)).unwrap_or(if far { 1.0 } else { 0.0 });
+        let w_d = if far {
+            smoothstep(0.45, 0.85, d)
+        } else {
+            1.0 - smoothstep(0.15, 0.55, d)
+        };
+        data[i] = (bg * w_d).clamp(0.0, 1.0);
+    }
+    GrayMap::new(w, h, data)
+}
+
+fn luma_mask(src_rgb: &RgbImage, lo: f32, hi: f32, invert: bool) -> GrayMap {
+    let (w, h) = src_rgb.dimensions();
+    let data = src_rgb
+        .pixels()
+        .map(|px| {
+            let l = rgb_luma(px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+            let t = smoothstep(lo, hi, l);
+            if invert { 1.0 - t } else { t }
+        })
+        .collect();
+    GrayMap::new(w, h, data)
+}
+
+fn heuristic_skin_mask(src_rgb: &RgbImage, matte: Option<&GrayMap>) -> GrayMap {
+    let (w, h) = src_rgb.dimensions();
+    let data = src_rgb
+        .pixels()
+        .enumerate()
+        .map(|(i, px)| {
+            let cb = 128.0 - 0.168736 * px[0] as f32 - 0.331264 * px[1] as f32 + 0.5 * px[2] as f32;
+            let cr = 128.0 + 0.5 * px[0] as f32 - 0.418688 * px[1] as f32 - 0.081312 * px[2] as f32;
+            let y = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+            let dc = ((cb - 105.0) / 22.0).powi(2) + ((cr - 150.0) / 20.0).powi(2);
+            let prob = if y > 40.0 { (-0.5 * dc).exp() } else { 0.0 };
+            let m = matte.map(|mm| mm.data[i].clamp(0.0, 1.0)).unwrap_or(1.0);
+            (prob * m).clamp(0.0, 1.0)
+        })
+        .collect();
+    GrayMap::new(w, h, data)
+}
+
+fn heuristic_foliage_mask(src_rgb: &RgbImage) -> GrayMap {
+    let (w, h) = src_rgb.dimensions();
+    let data = src_rgb
+        .pixels()
+        .map(|px| {
+            let (hue, sat, val) = rgb_to_hsv(px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+            let in_green = (1.0 - ((hue - 110.0).abs() / 46.0)).clamp(0.0, 1.0);
+            (in_green * smoothstep(0.14, 0.32, sat) * smoothstep(0.08, 0.20, val)).clamp(0.0, 1.0)
+        })
+        .collect();
+    GrayMap::new(w, h, data)
+}
+
+fn heuristic_sky_mask(
+    src_rgb: &RgbImage,
+    matte: Option<&GrayMap>,
+    depth: Option<&GrayMap>,
+) -> GrayMap {
+    let (w, h) = src_rgb.dimensions();
+    let mut data = vec![0.0f32; w as usize * h as usize];
+    for y in 0..h {
+        let y_norm = y as f32 / h.max(1) as f32;
+        let top_w = 1.0 - smoothstep(0.45, 0.72, y_norm);
+        for x in 0..w {
+            let i = y as usize * w as usize + x as usize;
+            let px = src_rgb.get_pixel(x, y);
+            let (r, g, b) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+            let bg = matte.map(|m| 1.0 - m.data[i].clamp(0.0, 1.0)).unwrap_or(1.0);
+            let far = depth.map(|d| smoothstep(0.55, 0.85, d.data[i])).unwrap_or(1.0);
+            let blue_or_dark = if b >= r * 0.92 || rgb_luma(r, g, b) < 0.22 { 1.0 } else { 0.3 };
+            data[i] = (top_w * bg * far * blue_or_dark).clamp(0.0, 1.0);
+        }
+    }
+    GrayMap::new(w, h, data)
+}
+
+fn heuristic_water_mask(src_rgb: &RgbImage) -> GrayMap {
+    let (w, h) = src_rgb.dimensions();
+    let mut data = vec![0.0f32; w as usize * h as usize];
+    for y in 0..h {
+        let y_norm = y as f32 / h.max(1) as f32;
+        let low_w = smoothstep(0.28, 0.55, y_norm);
+        for x in 0..w {
+            let i = y as usize * w as usize + x as usize;
+            let px = src_rgb.get_pixel(x, y);
+            let (hue, sat, val) = rgb_to_hsv(px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+            let in_aqua = (1.0 - ((hue - 198.0).abs() / 36.0)).clamp(0.0, 1.0);
+            data[i] = (low_w * in_aqua * smoothstep(0.10, 0.28, sat) * smoothstep(0.12, 0.28, val))
+                .clamp(0.0, 1.0);
+        }
+    }
+    GrayMap::new(w, h, data)
+}
+
+/// Applies all active region rules in deterministic priority order over linear float32 `img`.
+/// Returns `(region_key, coverage_percent)` for each applied region.
+pub fn apply_region_adjustments(
+    img: &mut F32Image,
+    rules: &BTreeMap<String, RegionRule>,
+    masks: &BTreeMap<String, GrayMap>,
+) -> Vec<(String, f32)> {
+    let mut active: Vec<(&String, &RegionRule)> = rules
+        .iter()
+        .filter(|(_, r)| !r.is_noop())
+        .collect();
+    active.sort_by_key(|(k, _)| priority_index(k.as_str()));
+
+    let (w, h) = (img.width as usize, img.height as usize);
+    let mut report = Vec::new();
+
+    for (key, rule) in active {
+        let Some(base_mask) = masks.get(key) else {
+            continue;
+        };
+        let mut eff = base_mask.data.clone();
+        if let Some(ref inter_key) = rule.intersect
+            && let Some(inter_m) = masks.get(inter_key)
+        {
+            for (v, &iv) in eff.iter_mut().zip(inter_m.data.iter()) {
+                *v *= iv.clamp(0.0, 1.0);
+            }
+        }
+        if let Some(ref excl_key) = rule.exclude
+            && let Some(excl_m) = masks.get(excl_key)
+        {
+            for (v, &ev) in eff.iter_mut().zip(excl_m.data.iter()) {
+                *v *= 1.0 - ev.clamp(0.0, 1.0);
+            }
+        }
+        if rule.feather > 0.5 {
+            eff = box_blur_f32(&eff, w, h, rule.feather.round() as usize);
+        }
+        let active_px = eff.iter().filter(|&&v| v > 0.1).count();
+        let coverage = active_px as f32 / eff.len().max(1) as f32 * 100.0;
+        report.push((key.clone(), coverage));
+        if active_px == 0 {
+            continue;
+        }
+
+        // Optional local contrast / sharpening luma reference buffers
+        let fine_blur = if rule.sharpen > 1e-4 {
+            Some(blur_luma(img, 1))
+        } else {
+            None
+        };
+        let wide_blur = if rule.clarity.abs() > 1e-4 {
+            let rad = ((w.min(h) as f32 * 0.008).round() as usize).clamp(4, 16);
+            Some(blur_luma(img, rad))
+        } else {
+            None
+        };
+
+        let exp_mult = 2.0f32.powf(rule.exposure_ev);
+        let temp_norm = (rule.temp_shift_k / 2000.0).clamp(-1.0, 1.0);
+        let r_gain = (1.0 + temp_norm * 0.15).clamp(0.72, 1.32);
+        let b_gain = (1.0 - temp_norm * 0.18).clamp(0.72, 1.32);
+        let g_gain = (1.0 - (rule.tint_shift / 120.0)).clamp(0.78, 1.25);
+
+        for i in 0..img.data.len() {
+            let alpha = (eff[i] * rule.strength).clamp(0.0, 1.0);
+            if alpha < 1e-4 {
+                continue;
+            }
+            let src = img.data[i];
+            let mut r = src[0];
+            let mut g = src[1];
+            let mut b = src[2];
+
+            // Exposure & WB
+            r *= exp_mult * r_gain;
+            g *= exp_mult * g_gain;
+            b *= exp_mult * b_gain;
+
+            // Whitening (removes yellow bias and lifts luminance cleanly — ideal for teeth/whites)
+            if rule.whiten > 1e-4 {
+                let w_s = rule.whiten;
+                let l = rgb_luma(r, g, b);
+                let desat = (w_s * 0.52).clamp(0.0, 0.75);
+                r = r * (1.0 - desat) + l * desat;
+                g = g * (1.0 - desat) + l * desat;
+                b = b * (1.0 - desat) + l * desat;
+                // Trim subtle yellow bias and lift gently in linear light
+                r *= 1.0 + w_s * 0.12;
+                g *= 1.0 + w_s * 0.15;
+                b *= 1.0 + w_s * 0.28;
+            }
+
+            // Dehaze (gentle black-floor tightening)
+            if rule.dehaze > 1e-4 {
+                let black = rule.dehaze * 0.08;
+                let scale = 1.0 / (1.0 - black).max(0.2);
+                r = ((r - black) * scale).max(0.0);
+                g = ((g - black) * scale).max(0.0);
+                b = ((b - black) * scale).max(0.0);
+            }
+
+            // Contrast around mid-gray (0.18 linear)
+            if rule.contrast.abs() > 1e-4 {
+                let p = (1.0 + rule.contrast * 0.9).clamp(0.35, 2.2);
+                let pivot = 0.18f32;
+                r = pivot * (r.max(1e-6) / pivot).powf(p);
+                g = pivot * (g.max(1e-6) / pivot).powf(p);
+                b = pivot * (b.max(1e-6) / pivot).powf(p);
+            }
+
+            // Hue rotation (only if requested)
+            if rule.hue_shift.abs() > 0.05 {
+                let (hh, ss, vv) = rgb_to_hsv(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
+                let mut nh = (hh + rule.hue_shift) % 360.0;
+                if nh < 0.0 {
+                    nh += 360.0;
+                }
+                let (nr, ng, nb) = hsv_to_rgb(nh, ss, vv);
+                r = nr;
+                g = ng;
+                b = nb;
+            }
+
+            // Saturation & Vibrance
+            if rule.sat_shift.abs() > 1e-4 || rule.vibrance.abs() > 1e-4 {
+                let l = rgb_luma(r, g, b);
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                let cur_sat = if max_c > 1e-4 {
+                    (max_c - min_c) / max_c
+                } else {
+                    0.0
+                };
+                let vib_boost = rule.vibrance * (1.0 - cur_sat);
+                let sat_mult = (1.0 + rule.sat_shift + vib_boost).clamp(0.0, 2.4);
+                r = l + (r - l) * sat_mult;
+                g = l + (g - l) * sat_mult;
+                b = l + (b - l) * sat_mult;
+            }
+
+            // Clarity & Sharpening (luminance-preserving unsharp mask)
+            let base_l = rgb_luma(src[0], src[1], src[2]);
+            let mut delta_l = 0.0f32;
+            if let Some(ref fb) = fine_blur {
+                delta_l += (base_l - fb[i]) * rule.sharpen * 1.4;
+            }
+            if let Some(ref wb) = wide_blur {
+                delta_l += (base_l - wb[i]) * rule.clarity * 0.9;
+            }
+            if delta_l.abs() > 1e-5 {
+                let cur_l = rgb_luma(r, g, b).max(1e-4);
+                let target_l = (cur_l + delta_l).clamp(0.0, 1.0);
+                let ratio = (target_l / cur_l).clamp(0.5, 1.8);
+                r *= ratio;
+                g *= ratio;
+                b *= ratio;
+            }
+
+            img.data[i] = [
+                (src[0] * (1.0 - alpha) + r.clamp(0.0, 1.0) * alpha).clamp(0.0, 1.0),
+                (src[1] * (1.0 - alpha) + g.clamp(0.0, 1.0) * alpha).clamp(0.0, 1.0),
+                (src[2] * (1.0 - alpha) + b.clamp(0.0, 1.0) * alpha).clamp(0.0, 1.0),
+            ];
+        }
+    }
+
+    report
+}
+
+fn blur_luma(img: &F32Image, radius: usize) -> Vec<f32> {
+    let luma: Vec<f32> = img
+        .data
+        .iter()
+        .map(|c| rgb_luma(linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2])))
+        .collect();
+    let blurred_srgb = box_blur_f32(&luma, img.width as usize, img.height as usize, radius);
+    // Return in linear space to match compositing deltas.
+    blurred_srgb
+        .into_iter()
+        .map(crate::analyze::srgb_to_linear)
+        .collect()
+}
+
+fn box_blur_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let x0 = x.saturating_sub(radius);
+            let x1 = (x + radius + 1).min(w);
+            let mut sum = 0.0f32;
+            for sx in x0..x1 {
+                sum += src[row + sx];
+            }
+            tmp[row + x] = sum / (x1 - x0) as f32;
+        }
+    }
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let y0 = y.saturating_sub(radius);
+        let y1 = (y + radius + 1).min(h);
+        let cnt = (y1 - y0) as f32;
+        for x in 0..w {
+            let mut sum = 0.0f32;
+            for sy in y0..y1 {
+                sum += tmp[sy * w + x];
+            }
+            out[y * w + x] = sum / cnt;
+        }
+    }
+    out
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let d = max_c - min_c;
+    let h = if d < 1e-6 {
+        0.0
+    } else if (max_c - r).abs() < 1e-6 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max_c - g).abs() < 1e-6 {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if max_c > 1e-6 { d / max_c } else { 0.0 };
+    (h, s, max_c)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let c = v * s;
+    let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    (r + m, g + m, b + m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgb;
+
+    #[test]
+    fn night_sky_mask_selects_dark_sky_only() {
+        let mut img = RgbImage::new(2, 1);
+        img.put_pixel(0, 0, Rgb([15, 22, 42])); // night sky
+        img.put_pixel(1, 0, Rgb([120, 175, 240])); // bright day sky
+        let mut raw = BTreeMap::new();
+        raw.insert("sky".to_string(), GrayMap::new(2, 1, vec![1.0, 1.0]));
+        let m = resolve_single_mask("night_sky", &img, None, None, &raw).unwrap();
+        assert!(m.data[0] > 0.9);
+        assert!(m.data[1] < 0.05);
+    }
+
+    #[test]
+    fn teeth_mask_refines_inner_mouth_for_daylight_and_warm_lighting() {
+        let mut img = RgbImage::new(3, 1);
+        img.put_pixel(0, 0, Rgb([215, 208, 190])); // daylight tooth
+        img.put_pixel(1, 0, Rgb([229, 193, 97]));  // tungsten-lit tooth
+        img.put_pixel(2, 0, Rgb([150, 50, 55]));   // gum/tongue
+        let mut raw = BTreeMap::new();
+        raw.insert("mouth".to_string(), GrayMap::new(3, 1, vec![1.0, 1.0, 1.0]));
+        let m = resolve_single_mask("teeth", &img, None, None, &raw).unwrap();
+        assert!(m.data[0] > 0.8, "daylight tooth should score high, got {}", m.data[0]);
+        assert!(m.data[1] > 0.8, "warm tooth should score high, got {}", m.data[1]);
+        assert!(m.data[2] < 0.05, "gum pixel should score low, got {}", m.data[2]);
+    }
+
+    #[test]
+    fn region_adjustment_modifies_masked_pixels_and_leaves_unmasked_intact() {
+        let mut img = F32Image {
+            width: 2,
+            height: 1,
+            data: vec![[0.4, 0.36, 0.28], [0.4, 0.36, 0.28]],
+        };
+        let mut masks = BTreeMap::new();
+        masks.insert("teeth".to_string(), GrayMap::new(2, 1, vec![1.0, 0.0]));
+        let mut rules = BTreeMap::new();
+        rules.insert(
+            "teeth".to_string(),
+            RegionRule {
+                whiten: 0.6,
+                ..Default::default()
+            },
+        );
+        apply_region_adjustments(&mut img, &rules, &masks);
+        // Masked pixel gets brighter & cooler (higher B/R ratio); unmasked pixel unchanged.
+        assert!(img.data[0][2] > img.data[1][2]);
+        assert!((img.data[1][0] - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn region_priority_orders_environment_before_portrait_details() {
+        assert!(priority_index("sky") < priority_index("subject"));
+        assert!(priority_index("subject") < priority_index("skin"));
+        assert!(priority_index("skin") < priority_index("teeth"));
+    }
+}

@@ -13,6 +13,8 @@ pub enum ModelSlot {
     Matting,
     Depth,
     Scene,
+    SceneParse,
+    FaceParse,
 }
 
 impl ModelSlot {
@@ -21,6 +23,8 @@ impl ModelSlot {
             ModelSlot::Matting => "matting",
             ModelSlot::Depth => "depth",
             ModelSlot::Scene => "scene",
+            ModelSlot::SceneParse => "scene-parse",
+            ModelSlot::FaceParse => "face-parse",
         }
     }
 }
@@ -146,6 +150,45 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         sha256: None,
         recommended: false,
     },
+    ModelSpec {
+        id: "segformer-b5-ade-640",
+        slot: ModelSlot::SceneParse,
+        filename: "segformer-b5-ade-640.onnx",
+        license: "NVIDIA MIT/Non-commercial",
+        input_size: 640,
+        description: "SegFormer-B5 ADE20K 150-class scene parser (sky, night_sky, water, foliage, buildings, etc.)",
+        download_url: Some(
+            "https://huggingface.co/Xenova/segformer-b5-finetuned-ade-640-640/resolve/main/onnx/model.onnx",
+        ),
+        sha256: Some("ea8305f7c32e7d5ccdaa24d97161e4246e027cfef5835c90d0f63454d7fbfb41"),
+        recommended: true,
+    },
+    ModelSpec {
+        id: "segformer-b3-ade-512",
+        slot: ModelSlot::SceneParse,
+        filename: "segformer-b3-ade-512.onnx",
+        license: "NVIDIA MIT/Non-commercial",
+        input_size: 512,
+        description: "SegFormer-B3 ADE20K lighter scene parser alternative",
+        download_url: Some(
+            "https://huggingface.co/onnx-community/segformer-b3-finetuned-ade-512-512-ONNX/resolve/main/onnx/model.onnx",
+        ),
+        sha256: None,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "face-parsing-b5",
+        slot: ModelSlot::FaceParse,
+        filename: "face-parsing-b5.onnx",
+        license: "MIT / Non-commercial",
+        input_size: 512,
+        description: "SegFormer-B5 19-class face/part parser (face, skin, eyes, brows, lips, mouth/teeth, hair, clothes)",
+        download_url: Some(
+            "https://huggingface.co/Xenova/face-parsing/resolve/main/onnx/model.onnx",
+        ),
+        sha256: Some("6d4e67af60ff78184745ebf74cc15163c0adc27d45cdeba31e3a03d1096fb8c3"),
+        recommended: true,
+    },
 ];
 
 #[derive(Debug, Clone)]
@@ -229,6 +272,8 @@ mod tests {
         assert!(MODEL_REGISTRY.iter().any(|m| m.slot == ModelSlot::Matting));
         assert!(MODEL_REGISTRY.iter().any(|m| m.slot == ModelSlot::Depth));
         assert!(MODEL_REGISTRY.iter().any(|m| m.slot == ModelSlot::Scene));
+        assert!(MODEL_REGISTRY.iter().any(|m| m.slot == ModelSlot::SceneParse));
+        assert!(MODEL_REGISTRY.iter().any(|m| m.slot == ModelSlot::FaceParse));
     }
 
     #[test]

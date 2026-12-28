@@ -51,6 +51,9 @@ dynfilm design --from-image reference.jpg -o ref_look.dynfilm
 dynfilm models list
 dynfilm models fetch birefnet-general
 dynfilm models verify
+
+# List supported per-object / per-part region keys for recipes
+dynfilm regions
 ```
 
 ## Environment Variables

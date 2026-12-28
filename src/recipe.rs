@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -18,6 +19,10 @@ pub struct Recipe {
     pub separation: SeparationRecipe,
     pub optics: OpticsRecipe,
     pub detail: DetailRecipe,
+    /// Optional region-specific adjustments keyed by semantic/tonal region name
+    /// (e.g. `subject`, `face`, `skin`, `teeth`, `sky`, `night_sky`, `water`, `foliage`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub regions: BTreeMap<String, RegionRule>,
 }
 
 impl Default for Recipe {
@@ -32,6 +37,7 @@ impl Default for Recipe {
             separation: SeparationRecipe::default(),
             optics: OpticsRecipe::default(),
             detail: DetailRecipe::default(),
+            regions: BTreeMap::new(),
         }
     }
 }
@@ -271,6 +277,141 @@ impl Default for DetailRecipe {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RegionRule {
+    /// Relative exposure shift in EV (`-2.0..=2.0`).
+    pub exposure_ev: f32,
+    /// Color temperature shift in Kelvin (`-2000.0..=2000.0`).
+    pub temp_shift_k: f32,
+    /// Green/magenta tint shift (`-60.0..=60.0`).
+    pub tint_shift: f32,
+    /// Relative saturation delta (`-1.0..=1.0`, `-1.0` = grayscale).
+    pub sat_shift: f32,
+    /// Selective saturation boost favoring less-saturated pixels (`-1.0..=1.0`).
+    pub vibrance: f32,
+    /// Hue rotation in degrees (`-60.0..=60.0`).
+    pub hue_shift: f32,
+    /// Local linear contrast shift (`-0.6..=0.8`).
+    pub contrast: f32,
+    /// Gentle haze/black-floor tightening (`0.0..=0.8`).
+    pub dehaze: f32,
+    /// Mid-frequency micro-contrast (`-0.6..=0.8`).
+    pub clarity: f32,
+    /// Fine-detail unsharp sharpening (`0.0..=1.0`).
+    pub sharpen: f32,
+    /// Removes yellow cast and gently lifts luminance (`0.0..=1.0`, ideal for `teeth` and `whites`).
+    pub whiten: f32,
+    /// Overall blend opacity for this region rule (`0.0..=1.0`).
+    pub strength: f32,
+    /// Optional extra mask feather radius in pixels (`0.0..=24.0`).
+    pub feather: f32,
+    /// Optional mask to intersect with (e.g. `"subject"`, `"background"`, `"face"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intersect: Option<String>,
+    /// Optional mask to subtract/exclude (e.g. `"teeth"`, `"eyes"`, `"skin"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<String>,
+}
+
+impl Default for RegionRule {
+    fn default() -> Self {
+        Self {
+            exposure_ev: 0.0,
+            temp_shift_k: 0.0,
+            tint_shift: 0.0,
+            sat_shift: 0.0,
+            vibrance: 0.0,
+            hue_shift: 0.0,
+            contrast: 0.0,
+            dehaze: 0.0,
+            clarity: 0.0,
+            sharpen: 0.0,
+            whiten: 0.0,
+            strength: 1.0,
+            feather: 0.0,
+            intersect: None,
+            exclude: None,
+        }
+    }
+}
+
+impl RegionRule {
+    pub fn clamp(&mut self) {
+        self.exposure_ev = finite_clamp(self.exposure_ev, -2.0, 2.0, 0.0);
+        self.temp_shift_k = finite_clamp(self.temp_shift_k, -2000.0, 2000.0, 0.0);
+        self.tint_shift = finite_clamp(self.tint_shift, -60.0, 60.0, 0.0);
+        self.sat_shift = finite_clamp(self.sat_shift, -1.0, 1.0, 0.0);
+        self.vibrance = finite_clamp(self.vibrance, -1.0, 1.0, 0.0);
+        self.hue_shift = finite_clamp(self.hue_shift, -60.0, 60.0, 0.0);
+        self.contrast = finite_clamp(self.contrast, -0.6, 0.8, 0.0);
+        self.dehaze = finite_clamp(self.dehaze, 0.0, 0.8, 0.0);
+        self.clarity = finite_clamp(self.clarity, -0.6, 0.8, 0.0);
+        self.sharpen = finite_clamp(self.sharpen, 0.0, 1.0, 0.0);
+        self.whiten = finite_clamp(self.whiten, 0.0, 1.0, 0.0);
+        self.strength = finite_clamp(self.strength, 0.0, 1.0, 1.0);
+        self.feather = finite_clamp(self.feather, 0.0, 24.0, 0.0);
+        self.intersect = self
+            .intersect
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        self.exclude = self
+            .exclude
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+    }
+
+    pub fn is_noop(&self) -> bool {
+        self.strength < 1e-4
+            || (self.exposure_ev.abs() < 1e-4
+                && self.temp_shift_k.abs() < 1.0
+                && self.tint_shift.abs() < 0.1
+                && self.sat_shift.abs() < 1e-4
+                && self.vibrance.abs() < 1e-4
+                && self.hue_shift.abs() < 0.05
+                && self.contrast.abs() < 1e-4
+                && self.dehaze < 1e-4
+                && self.clarity.abs() < 1e-4
+                && self.sharpen < 1e-4
+                && self.whiten < 1e-4)
+    }
+
+    pub fn blend(&self, other: &RegionRule, weight_self: f32) -> RegionRule {
+        let w = weight_self.clamp(0.0, 1.0);
+        let iw = 1.0 - w;
+        let lerp = |a: f32, b: f32| a * w + b * iw;
+        let mut r = RegionRule {
+            exposure_ev: lerp(self.exposure_ev, other.exposure_ev),
+            temp_shift_k: lerp(self.temp_shift_k, other.temp_shift_k),
+            tint_shift: lerp(self.tint_shift, other.tint_shift),
+            sat_shift: lerp(self.sat_shift, other.sat_shift),
+            vibrance: lerp(self.vibrance, other.vibrance),
+            hue_shift: lerp(self.hue_shift, other.hue_shift),
+            contrast: lerp(self.contrast, other.contrast),
+            dehaze: lerp(self.dehaze, other.dehaze),
+            clarity: lerp(self.clarity, other.clarity),
+            sharpen: lerp(self.sharpen, other.sharpen),
+            whiten: lerp(self.whiten, other.whiten),
+            strength: lerp(self.strength, other.strength),
+            feather: lerp(self.feather, other.feather),
+            intersect: if w >= 0.5 {
+                self.intersect.clone()
+            } else {
+                other.intersect.clone()
+            },
+            exclude: if w >= 0.5 {
+                self.exclude.clone()
+            } else {
+                other.exclude.clone()
+            },
+        };
+        r.clamp();
+        r
+    }
+}
+
 impl Recipe {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
@@ -389,6 +530,16 @@ impl Recipe {
         self.detail.clarity = finite_clamp(self.detail.clarity, -40.0, 60.0, 8.0);
         self.detail.texture = finite_clamp(self.detail.texture, -40.0, 60.0, 4.0);
         self.detail.sharpen = finite_clamp(self.detail.sharpen, 0.0, 80.0, 12.0);
+
+        let mut normalized_regions = BTreeMap::new();
+        for (k, mut rule) in std::mem::take(&mut self.regions) {
+            let key = k.trim().to_ascii_lowercase().replace('-', "_");
+            if !key.is_empty() {
+                rule.clamp();
+                normalized_regions.insert(key, rule);
+            }
+        }
+        self.regions = normalized_regions;
     }
 
     /// Deep-merges a JSON patch (RFC 7396 merge-patch semantics) into this recipe and validates.
@@ -472,6 +623,17 @@ impl Recipe {
         out.detail.clarity = lerp(self.detail.clarity, other.detail.clarity);
         out.detail.texture = lerp(self.detail.texture, other.detail.texture);
         out.detail.sharpen = lerp(self.detail.sharpen, other.detail.sharpen);
+        let mut merged_regions = BTreeMap::new();
+        for (k, a) in &self.regions {
+            let b = other.regions.get(k).cloned().unwrap_or_default();
+            merged_regions.insert(k.clone(), a.blend(&b, w));
+        }
+        for (k, b) in &other.regions {
+            if !merged_regions.contains_key(k) {
+                merged_regions.insert(k.clone(), RegionRule::default().blend(b, w));
+            }
+        }
+        out.regions = merged_regions;
         out.validate_and_clamp();
         out
     }
@@ -584,6 +746,30 @@ impl Recipe {
                         "clarity": { "type": "number", "minimum": -40.0, "maximum": 60.0 },
                         "texture": { "type": "number", "minimum": -40.0, "maximum": 60.0 },
                         "sharpen": { "type": "number", "minimum": 0.0, "maximum": 80.0 }
+                    }
+                },
+                "regions": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "exposure_ev": { "type": "number", "minimum": -2.0, "maximum": 2.0 },
+                            "temp_shift_k": { "type": "number", "minimum": -2000.0, "maximum": 2000.0 },
+                            "tint_shift": { "type": "number", "minimum": -60.0, "maximum": 60.0 },
+                            "sat_shift": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                            "vibrance": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                            "hue_shift": { "type": "number", "minimum": -60.0, "maximum": 60.0 },
+                            "contrast": { "type": "number", "minimum": -0.6, "maximum": 0.8 },
+                            "dehaze": { "type": "number", "minimum": 0.0, "maximum": 0.8 },
+                            "clarity": { "type": "number", "minimum": -0.6, "maximum": 0.8 },
+                            "sharpen": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "whiten": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "feather": { "type": "number", "minimum": 0.0, "maximum": 24.0 },
+                            "intersect": { "type": ["string", "null"] },
+                            "exclude": { "type": ["string", "null"] }
+                        }
                     }
                 }
             }

@@ -14,11 +14,15 @@ use dynfilm::matte::{
     GrayMap, build_anti_halo_plate, cleanup_matte_morphology, guided_filter_color,
 };
 use dynfilm::perceive::{
-    fetch_model, load_depth_model, load_matting_model, load_scene_model, print_model_status,
-    verify_models,
+    ParseModel, fetch_model, load_depth_model, load_face_parse_model, load_matting_model,
+    load_scene_model, load_scene_parse_model, print_model_status, verify_models,
 };
 use dynfilm::qa::{collect_warnings, write_debug_contact_sheet};
 use dynfilm::recipe::Recipe;
+use dynfilm::regions::{
+    apply_region_adjustments, build_region_masks, collect_needed_regions, needs_face_parse,
+    needs_scene_parse, print_supported_regions,
+};
 use dynfilm::solver::{DepthStats, MatteStats, ResolvedPlan, solve};
 use image::RgbImage;
 use rayon::prelude::*;
@@ -115,6 +119,8 @@ enum Commands {
         #[command(subcommand)]
         action: ModelsAction,
     },
+    /// List supported region keys for per-object/part recipe adjustments
+    Regions,
 }
 
 #[derive(Subcommand)]
@@ -181,6 +187,10 @@ fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Commands::Regions => {
+            print_supported_regions();
+            Ok(())
+        }
     }
 }
 
@@ -318,6 +328,33 @@ fn cmd_apply(
         (None, false) => Some(Recipe::default()),
     };
 
+    // Only load heavy semantic/face parsers when at least one active recipe requests them.
+    let mut want_scene_parse = false;
+    let mut want_face_parse = false;
+    let mut check_recipe = |r: &Recipe| {
+        let needed = collect_needed_regions(&r.regions);
+        want_scene_parse |= needs_scene_parse(&needed);
+        want_face_parse |= needs_face_parse(&needed);
+    };
+    if let Some(ref r) = single_recipe {
+        check_recipe(r);
+    }
+    if let Some(ref list) = auto_recipes {
+        for (_, r) in list {
+            check_recipe(r);
+        }
+    }
+    let scene_parser: Option<Arc<Mutex<Box<dyn ParseModel>>>> = if want_scene_parse {
+        load_scene_parse_model(cfg)?.map(|m| Arc::new(Mutex::new(m)))
+    } else {
+        None
+    };
+    let face_parser: Option<Arc<Mutex<Box<dyn ParseModel>>>> = if want_face_parse {
+        load_face_parse_model(cfg)?.map(|m| Arc::new(Mutex::new(m)))
+    } else {
+        None
+    };
+
     if is_batch {
         let out_dir = output.context("batch mode requires -o <output_dir>")?;
         fs::create_dir_all(out_dir)?;
@@ -334,6 +371,8 @@ fn cmd_apply(
                 matting.as_ref(),
                 depth.as_ref(),
                 scene_model.as_ref(),
+                scene_parser.as_ref(),
+                face_parser.as_ref(),
                 save_grade,
                 debug,
                 no_blur,
@@ -375,6 +414,8 @@ fn cmd_apply(
             matting.as_ref(),
             depth.as_ref(),
             scene_model.as_ref(),
+            scene_parser.as_ref(),
+            face_parser.as_ref(),
             save_grade,
             debug,
             no_blur,
@@ -397,6 +438,8 @@ fn process_single(
     matting: Option<&Arc<Mutex<Box<dyn dynfilm::perceive::MattingModel>>>>,
     depth: Option<&Arc<Mutex<Box<dyn dynfilm::perceive::DepthModel>>>>,
     scene_model: Option<&Arc<Mutex<Box<dyn dynfilm::perceive::SceneModel>>>>,
+    scene_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
+    face_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
     save_grade: bool,
     debug: bool,
     no_blur: bool,
@@ -567,11 +610,36 @@ fn process_single(
         }
     }
 
+    // Optional per-region adjustments (subject, face, skin, teeth, eyes, lips, sky, night_sky, water, foliage, etc.)
+    let needed_regions = collect_needed_regions(&recipe.regions);
+    let mut region_report = Vec::new();
+    if !needed_regions.is_empty() {
+        let masks = build_region_masks(
+            &rgb,
+            &src_hash,
+            &needed_regions,
+            refined_matte.as_ref(),
+            depth_map.as_ref(),
+            cache,
+            scene_parser,
+            face_parser,
+        )?;
+        region_report = apply_region_adjustments(&mut final_f32, &recipe.regions, &masks);
+    }
+
     final_f32.save_with_format(&out_path, quality)?;
 
     let warnings = collect_warnings(&stats, refined_matte.as_ref(), &plan);
     for w in &warnings {
         eprintln!("[qa] {}: {w}", src_path.display());
+    }
+    if !region_report.is_empty() {
+        let summary = region_report
+            .iter()
+            .map(|(k, pct)| format!("{k}={pct:.2}%"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("Applied regions: {summary}");
     }
 
     if debug {

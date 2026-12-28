@@ -36,6 +36,14 @@ Units and tasteful ranges (IMPORTANT):
 - detail.grain_amount is 0..60 (subtle film = 6 to 14).
 - detail.clarity / texture are -40..60 (typical 0 to 15).
 - detail.sharpen is 0..80 (typical 8 to 18).
+- Optional `regions` maps object/part names to targeted local rules (omit `{}` if unneeded).
+  Supported keys: subject, background, near_bg, far_bg, sky, night_sky, clouds, water, foliage,
+  mountain, sand, ground, buildings, vehicles, animals, food, lights, shadows, midtones, highlights,
+  hotspots, whites, clothing, hat, hair, neck, face, skin, eyebrows, eyes, lips, mouth, teeth.
+  Each region accepts: exposure_ev (-2..2), temp_shift_k (-2000..2000), tint_shift (-60..60),
+  sat_shift (-1..1), vibrance (-1..1), hue_shift (-60..60), contrast (-0.6..0.8), dehaze (0..0.8),
+  clarity (-0.6..0.8), sharpen (0..1), whiten (0..1, ideal for teeth/whites), strength (0..1),
+  feather (0..24), intersect (optional region name), exclude (optional region name).
 
 Example tasteful recipe:
 {\"schema_version\":1,\"name\":\"Window Editorial\",\"scene\":{\"tags\":[\"portrait\",\"daylight\",\"editorial\"],\"description\":\"Soft daylight portrait with clean whites and gentle depth bokeh\"},\"wb\":{\"strategy\":\"auto_neutralize\",\"strength\":0.6,\"max_shift_k\":1300,\"bias_k\":-80,\"bias_tint\":0},\"tone\":{\"black_p05_target\":0.04,\"mid_p50_target\":0.48,\"highlight_p995_ceiling\":0.9,\"contrast_feel\":\"soft\",\"preserve_shadow_detail\":0.6,\"dehaze_strength\":0.25},\"color\":{\"protect_skin\":true,\"clean_yellow_whites\":0.45,\"vibrance_boost\":18,\"saturation_bias\":0,\"shadow_split\":{\"hue\":215,\"strength\":0.16,\"lum\":0},\"highlight_split\":{\"hue\":38,\"strength\":0.12,\"lum\":0},\"vignette\":-6},\"separation\":{\"bg_exposure_ev\":-0.12,\"bg_temp_shift_k\":-120,\"bg_sat_shift\":-0.05},\"optics\":{\"mode\":\"depth_bokeh\",\"strength\":0.55,\"blades\":8,\"blade_curvature\":90,\"specular_threshold\":0.8,\"specular_boost\":0.2,\"hotspot_attenuation\":0.25,\"anti_halo\":true},\"detail\":{\"grain_amount\":8,\"clarity\":6,\"texture\":3,\"sharpen\":12}}";
