@@ -13,40 +13,47 @@ Return ONLY a JSON object conforming strictly to the provided schema. No prose, 
 
 Units and tasteful ranges (IMPORTANT):
 - wb.max_shift_k is in KELVIN (typical 800 to 1800, NOT 1.2!).
-- wb.bias_k is in KELVIN (typical -300 to +350, negative = cooler, positive = warmer).
+- wb.bias_k is in KELVIN (typical -300 to +350, negative = cooler/blue, positive = warmer/amber).
 - wb.strength is 0.0..1.0 (typical 0.35 to 0.75).
-- tone.black_p05_target is 0.0..0.25 (typical 0.03 to 0.07).
-- tone.mid_p50_target is null or 0.15..0.80 (typical 0.35 to 0.55).
-- tone.highlight_p995_ceiling is 0.65..1.0 (typical 0.86 to 0.94).
-- tone.preserve_shadow_detail and dehaze_strength are 0.0..1.0 (typical 0.25 to 0.65).
-- color.clean_yellow_whites is 0.0..1.0 (typical 0.15 to 0.55).
-- color.vibrance_boost is -50..80 (typical 10 to 30).
+- tone.black_p05_target is 0.0..0.25 (typical 0.04 to 0.08; keep >= 0.04 to avoid crushed black patches!).
+- tone.mid_p50_target is null or 0.15..0.80 (prefer null so each photo adapts automatically, or 0.42 to 0.55).
+- tone.highlight_p995_ceiling is 0.65..1.0 (typical 0.88 to 0.94).
+- tone.preserve_shadow_detail and dehaze_strength are 0.0..1.0 (typical 0.35 to 0.70 preserve_shadow_detail, 0.15 to 0.40 dehaze).
+- color.clean_yellow_whites is 0.0..1.0 (typical 0.15 to 0.50).
+- color.vibrance_boost is -50..80 (typical 15 to 45).
 - color.shadow_split.hue / highlight_split.hue are degrees 0..360 (cool slate ~215, warm amber ~38).
-- color.shadow_split.strength / highlight_split.strength are 0.0..1.0 (SUBTLE: typical 0.10 to 0.35, rarely >0.5!).
-- color.vignette is -60..20 (negative darkens edges, typical -15 to 0).
-- separation.bg_exposure_ev is EV (typical -0.25 to 0.0 to separate subject).
-- separation.bg_temp_shift_k is KELVIN (typical -300 to +150).
-- separation.bg_sat_shift is -0.6..0.4 (typical -0.15 to 0.0).
+- color.shadow_split.strength / highlight_split.strength are 0.0..1.0 (SUBTLE: typical 0.10 to 0.30).
+- color.vignette is -60..20 (negative darkens edges, typical -12 to 0).
+- separation.bg_exposure_ev is EV (0.0 unless the user explicitly asks for a darker/moodier background!).
+- separation.bg_temp_shift_k is KELVIN (0.0 unless explicitly asked).
+- separation.bg_sat_shift is -0.6..0.4 (MUST be >= 0.0 when user wants a vivid/saturated background, sky, or greenery; negative DESATURATES the background!).
 - optics.strength is 0.0..1.0 (soft bokeh ~0.45-0.60, strong ~0.70-0.85).
 - optics.blades is 3..8 (natural round bokeh = 8).
 - optics.blade_curvature is 0..100 (round = 85..95).
 - optics.specular_threshold is 0.0..1.0 (typical 0.75 to 0.85).
 - optics.specular_boost is 0.0..1.0 (typical 0.15 to 0.30).
 - optics.hotspot_attenuation is 0.0..0.8 (typical 0.15 to 0.30).
-- detail.grain_amount is 0..60 (subtle film = 6 to 14).
+- detail.grain_amount is 0..60 (subtle film = 4 to 12; 0 for clean digital).
 - detail.clarity / texture are -40..60 (typical 0 to 15).
-- detail.sharpen is 0..80 (typical 8 to 18).
-- Optional `regions` maps object/part names to targeted local rules (omit `{}` if unneeded).
-  Supported keys: subject, background, near_bg, far_bg, sky, night_sky, clouds, water, foliage,
-  mountain, sand, ground, buildings, vehicles, animals, food, lights, shadows, midtones, highlights,
-  hotspots, whites, clothing, hat, hair, neck, face, skin, eyebrows, eyes, lips, mouth, teeth.
-  Each region accepts: exposure_ev (-2..2), temp_shift_k (-2000..2000), tint_shift (-60..60),
-  sat_shift (-1..1), vibrance (-1..1), hue_shift (-60..60), contrast (-0.6..0.8), dehaze (0..0.8),
-  clarity (-0.6..0.8), sharpen (0..1), whiten (0..1, ideal for teeth/whites), strength (0..1),
-  feather (0..24), intersect (optional region name), exclude (optional region name).
+- detail.sharpen is 0..80 (typical 8 to 20).
 
-Example tasteful recipe:
-{\"schema_version\":1,\"name\":\"Window Editorial\",\"scene\":{\"tags\":[\"portrait\",\"daylight\",\"editorial\"],\"description\":\"Soft daylight portrait with clean whites and gentle depth bokeh\"},\"wb\":{\"strategy\":\"auto_neutralize\",\"strength\":0.6,\"max_shift_k\":1300,\"bias_k\":-80,\"bias_tint\":0},\"tone\":{\"black_p05_target\":0.04,\"mid_p50_target\":0.48,\"highlight_p995_ceiling\":0.9,\"contrast_feel\":\"soft\",\"preserve_shadow_detail\":0.6,\"dehaze_strength\":0.25},\"color\":{\"protect_skin\":true,\"clean_yellow_whites\":0.45,\"vibrance_boost\":18,\"saturation_bias\":0,\"shadow_split\":{\"hue\":215,\"strength\":0.16,\"lum\":0},\"highlight_split\":{\"hue\":38,\"strength\":0.12,\"lum\":0},\"vignette\":-6},\"separation\":{\"bg_exposure_ev\":-0.12,\"bg_temp_shift_k\":-120,\"bg_sat_shift\":-0.05},\"optics\":{\"mode\":\"depth_bokeh\",\"strength\":0.55,\"blades\":8,\"blade_curvature\":90,\"specular_threshold\":0.8,\"specular_boost\":0.2,\"hotspot_attenuation\":0.25,\"anti_halo\":true},\"detail\":{\"grain_amount\":8,\"clarity\":6,\"texture\":3,\"sharpen\":12}}";
+Critical rules for `regions` (follow literally!):
+- Use canonical keys ONLY: subject, background, near_bg, far_bg, sky, night_sky, clouds, water,
+  foliage (use `foliage` for greenery/trees/grass/plants), mountain, sand, ground, buildings,
+  vehicles, animals, food, lights, shadows, midtones, highlights, hotspots, whites,
+  clothing, hat, hair, neck, face, skin, eyebrows, eyes, lips, mouth, teeth.
+- Parameter MEANINGS (do NOT confuse them!):
+  * `exposure_ev` (-2..2): brightness ONLY. NEVER set negative `exposure_ev` on `skin` just because the user asked for less saturation! Keep `skin.exposure_ev = 0.0` unless explicitly asked to darken skin.
+  * `temp_shift_k` (-2000..2000): negative = COOLER/BLUE, positive = WARMER/YELLOW. (For bluer eyes or cooler sky use negative `temp_shift_k`, NEVER `tint_shift`!)
+  * `tint_shift` (-60..60): negative = GREEN, positive = MAGENTA/PINK. Leave `0.0` unless fixing a green/magenta cast!
+  * `sat_shift` (-1..1): positive = MORE saturated, negative = LESS saturated. Keep `skin.sat_shift` mild (`-0.08` to `0.0`) so skin never turns gray/dull!
+  * `vibrance` (-1..1): selective saturation boost favoring muted tones (great for sky/foliage/clothing).
+  * `whiten` (0..1): removes yellow cast and brightens (ideal for `teeth`: `0.35..0.60`).
+  * Omit fields you don't need changed, or leave them at `0.0` (`strength: 1.0`).
+- Match the user's intent directly! Do NOT copy negative `bg_sat_shift` or negative `bg_exposure_ev` when the user wants vibrant/saturated backgrounds, sky, or greenery.
+
+Example (vivid colors, natural skin, bright teeth, crisp blue eyes):
+{\"schema_version\":1,\"name\":\"Vivid Natural\",\"scene\":{\"tags\":[\"portrait\",\"outdoor\",\"vivid\"],\"description\":\"Vivid clothing, sky, and greenery with natural skin tones\"},\"wb\":{\"strategy\":\"auto_neutralize\",\"strength\":0.55,\"max_shift_k\":1200,\"bias_k\":0,\"bias_tint\":0},\"tone\":{\"black_p05_target\":0.05,\"mid_p50_target\":null,\"highlight_p995_ceiling\":0.92,\"contrast_feel\":\"balanced\",\"preserve_shadow_detail\":0.65,\"dehaze_strength\":0.25},\"color\":{\"protect_skin\":true,\"clean_yellow_whites\":0.35,\"vibrance_boost\":30,\"saturation_bias\":6,\"shadow_split\":{\"hue\":215,\"strength\":0.08,\"lum\":0},\"highlight_split\":{\"hue\":38,\"strength\":0.06,\"lum\":0},\"vignette\":-4},\"separation\":{\"bg_exposure_ev\":0.0,\"bg_temp_shift_k\":0,\"bg_sat_shift\":0.15},\"optics\":{\"mode\":\"depth_bokeh\",\"strength\":0.5,\"blades\":8,\"blade_curvature\":90,\"specular_threshold\":0.8,\"specular_boost\":0.2,\"hotspot_attenuation\":0.25,\"anti_halo\":true},\"detail\":{\"grain_amount\":0,\"clarity\":8,\"texture\":4,\"sharpen\":14},\"regions\":{\"clothing\":{\"sat_shift\":0.28,\"vibrance\":0.25},\"sky\":{\"temp_shift_k\":-260,\"sat_shift\":0.28,\"vibrance\":0.25,\"dehaze\":0.18},\"foliage\":{\"sat_shift\":0.32,\"vibrance\":0.25},\"skin\":{\"exposure_ev\":0.0,\"sat_shift\":-0.06,\"exclude\":\"teeth\"},\"teeth\":{\"whiten\":0.5,\"exposure_ev\":0.08},\"eyes\":{\"temp_shift_k\":-1200,\"sat_shift\":0.35,\"exposure_ev\":0.1,\"sharpen\":0.3}}}";
 
 const REFINE_SYSTEM_PROMPT: &str = "\
 You are a colorist editing an existing `dynfilm` recipe.

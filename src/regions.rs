@@ -252,11 +252,33 @@ pub fn ensure_face_parse_cached(
     for (k, crop_map) in predicted {
         let mut proj = vec![0.0f32; w as usize * h as usize];
         let resized = crop_map.resize_bilinear(dcw, dch);
+        // Feather any interior crop boundary smoothly so neck/torso grading never shows a hard horizontal seam.
+        let fade_bottom = dy0 + dch < h.saturating_sub(2);
+        let fade_top = dy0 > 2;
+        let fade_left = dx0 > 2;
+        let fade_right = dx0 + dcw < w.saturating_sub(2);
+        let fade_y = ((dch as f32 * 0.14).round() as u32).clamp(4, 48);
+        let fade_x = ((dcw as f32 * 0.10).round() as u32).clamp(4, 32);
         for cy in 0..dch {
+            let mut wy = 1.0f32;
+            if fade_top && cy < fade_y {
+                wy = wy.min(cy as f32 / fade_y as f32);
+            }
+            if fade_bottom && dch - 1 - cy < fade_y {
+                wy = wy.min((dch - 1 - cy) as f32 / fade_y as f32);
+            }
             let dy = (dy0 + cy) as usize;
             for cx in 0..dcw {
+                let mut wx = 1.0f32;
+                if fade_left && cx < fade_x {
+                    wx = wx.min(cx as f32 / fade_x as f32);
+                }
+                if fade_right && dcw - 1 - cx < fade_x {
+                    wx = wx.min((dcw - 1 - cx) as f32 / fade_x as f32);
+                }
                 let dx = (dx0 + cx) as usize;
-                proj[dy * w as usize + dx] = resized.data[cy as usize * dcw as usize + cx as usize];
+                proj[dy * w as usize + dx] =
+                    resized.data[cy as usize * dcw as usize + cx as usize] * wx * wy;
             }
         }
         let _ = cache.save_map(

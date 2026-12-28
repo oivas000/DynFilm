@@ -202,6 +202,8 @@ fn cmd_design(
     no_llm: bool,
     output: &Path,
 ) -> Result<()> {
+    // Auto-append `.dynfilm` when the caller omits a file extension (e.g. `-o ./rare-view`).
+    let output_path = ensure_recipe_extension(output);
     let result_recipe = if let Some(ref img_path) = from_image {
         let rgb = load_oriented_rgb(img_path)?;
         let stats = analyze_image(&rgb);
@@ -228,9 +230,19 @@ fn cmd_design(
         bail!("provide a prompt, --refine with -f, or --from-image");
     };
 
-    result_recipe.save(output)?;
-    println!("Saved recipe \"{}\" to {}", result_recipe.name, output.display());
+    result_recipe.save(&output_path)?;
+    println!("Saved recipe \"{}\" to {}", result_recipe.name, output_path.display());
     Ok(())
+}
+
+fn ensure_recipe_extension(path: &Path) -> PathBuf {
+    if path.extension().is_none() {
+        let mut s = path.as_os_str().to_os_string();
+        s.push(".dynfilm");
+        PathBuf::from(s)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 fn cmd_inspect(
@@ -831,5 +843,21 @@ mod tests {
         assert!(ensure_not_overwriting_source(&src, &src).is_err());
         let dst = dir.path().join("photo_out.jpg");
         assert!(ensure_not_overwriting_source(&src, &dst).is_ok());
+    }
+
+    #[test]
+    fn appends_dynfilm_extension_when_missing() {
+        assert_eq!(
+            ensure_recipe_extension(Path::new("./rare-view")),
+            PathBuf::from("./rare-view.dynfilm")
+        );
+        assert_eq!(
+            ensure_recipe_extension(Path::new("looks/night.toml")),
+            PathBuf::from("looks/night.toml")
+        );
+        assert_eq!(
+            ensure_recipe_extension(Path::new("looks/night.dynfilm")),
+            PathBuf::from("looks/night.dynfilm")
+        );
     }
 }
