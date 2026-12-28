@@ -17,6 +17,25 @@ pub struct F32Image {
 }
 
 impl F32Image {
+    pub fn from_rgb8_linear(img: &RgbImage) -> Self {
+        let (width, height) = img.dimensions();
+        let data = img
+            .pixels()
+            .map(|p| {
+                [
+                    srgb_to_linear(p[0] as f32 / 255.0),
+                    srgb_to_linear(p[1] as f32 / 255.0),
+                    srgb_to_linear(p[2] as f32 / 255.0),
+                ]
+            })
+            .collect();
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
+
     pub fn load_linear(path: &Path) -> Result<Self> {
         let dyn_img = image::open(path)
             .with_context(|| format!("failed to open rendered image {}", path.display()))?;

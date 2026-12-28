@@ -122,6 +122,26 @@ pub fn audit_recipe_for_prompt(recipe: &Recipe, prompt: &str) -> Vec<String> {
         ));
     }
 
+    if let Some(lips) = recipe.regions.get("lips")
+        && (p.contains("pink lip") || p.contains("rose lip") || p.contains("magenta lip"))
+        && lips.hue_shift > 15.0
+    {
+        warnings.push(format!(
+            "regions.lips.hue_shift={:+.1} rotates red lips toward yellow/green! Use negative hue_shift (-20..-35) and/or positive tint_shift for pink",
+            lips.hue_shift
+        ));
+    }
+
+    if let Some(hair) = recipe.regions.get("hair")
+        && p.contains("black hair")
+        && hair.temp_shift_k < -800.0
+    {
+        warnings.push(format!(
+            "regions.hair.temp_shift_k={:.0} tints hair blue instead of black; use sat_shift=-1.0 and negative exposure_ev",
+            hair.temp_shift_k
+        ));
+    }
+
     let wants_blur = p.contains("bokeh")
         || p.contains("blur")
         || p.contains("depth of field")

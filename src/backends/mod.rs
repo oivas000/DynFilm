@@ -1,4 +1,5 @@
 pub mod artcraft;
+pub mod native;
 
 use crate::solver::LensBlurParams;
 use anyhow::Result;

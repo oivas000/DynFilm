@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use dynfilm::analyze::{SceneStats, analyze_image, downscale_rgb, load_oriented_rgb};
 use dynfilm::backends::RenderBackend;
 use dynfilm::backends::artcraft::ArtCraftBackend;
+use dynfilm::backends::native::{grade_image_in_memory, lens_blur_in_memory};
 use dynfilm::cache::{DiskCache, sha256_file};
 use dynfilm::composite::{F32Image, accumulate_depth_band, composite_subject_over_bg, premultiply_fg};
 use dynfilm::config::{AppConfig, ModelSlot, find_model_spec};
@@ -98,6 +99,9 @@ enum Commands {
         /// JPEG output quality (1..100, default 95 with 4:4:4 subsampling)
         #[arg(long, default_value_t = DEFAULT_JPEG_QUALITY)]
         quality: u8,
+        /// Rendering backend: native (pure Rust, zero external CLIs) or artcraft (lightcraft/photocraft)
+        #[arg(long, default_value = "native")]
+        backend: String,
     },
     /// Analyze a photo and print resolved parameters without rendering
     Inspect {
@@ -154,6 +158,7 @@ fn main() -> Result<()> {
             debug,
             no_blur,
             quality,
+            backend,
         } => cmd_apply(
             &cfg,
             &input,
@@ -164,6 +169,7 @@ fn main() -> Result<()> {
             debug,
             no_blur,
             quality,
+            &backend,
         ),
         Commands::Inspect {
             input,
@@ -327,10 +333,18 @@ fn cmd_apply(
     debug: bool,
     no_blur: bool,
     quality: u8,
+    backend_name: &str,
 ) -> Result<()> {
-    let backend = ArtCraftBackend::default();
-    for w in backend.check_versions()? {
-        eprintln!("[warn] {w}");
+    let use_native = match backend_name.to_ascii_lowercase().as_str() {
+        "native" | "rust" => true,
+        "artcraft" => false,
+        other => bail!("unknown backend `{other}` (use `native` or `artcraft`)"),
+    };
+    let artcraft = ArtCraftBackend::default();
+    if !use_native {
+        for w in artcraft.check_versions()? {
+            eprintln!("[warn] {w}");
+        }
     }
 
     let files = collect_input_images(input)?;
@@ -526,7 +540,8 @@ fn cmd_apply(
             &j.stats,
             &j.recipe,
             &j.match_note,
-            &backend,
+            &artcraft,
+            use_native,
             &cache,
             matting_id,
             depth_id,
@@ -558,6 +573,7 @@ fn render_cached_job(
     recipe: &Recipe,
     match_note: &str,
     backend: &ArtCraftBackend,
+    use_native: bool,
     cache: &DiskCache,
     matting_id: Option<&str>,
     depth_id: Option<&str>,
@@ -697,76 +713,173 @@ fn render_cached_job(
     } else {
         None
     };
-    drop(rgb);
 
-    let tmp_dir = tempfile::tempdir().context("failed to create temp working directory")?;
-    let graded_png = tmp_dir.path().join("graded_16bit.png");
-    backend.render_grade(src_path, &graded_png, &plan.lightcraft_settings)?;
-
-    let mut final_f32 = F32Image::load_linear(&graded_png)?;
-    let _ = fs::remove_file(&graded_png);
     let mut anti_halo_debug: Option<RgbImage> = None;
 
-    if plan.lens_blur.enabled
-        && let Some(ref m) = refined_matte
-    {
-        let graded_rgb8 = final_f32.to_rgb8();
-        let plate_rgb = if plan.lens_blur.anti_halo {
-            let m_full = m.resize_bilinear(graded_rgb8.width(), graded_rgb8.height());
-            build_anti_halo_plate(&graded_rgb8, &m_full, plan.lens_blur.hotspot_attenuation)
-        } else {
-            graded_rgb8
-        };
-        let plate_path = tmp_dir.path().join("plate.png");
-        plate_rgb.save(&plate_path)?;
-        if debug {
-            anti_halo_debug = Some(downscale_rgb(&plate_rgb, 512));
-        }
-        drop(plate_rgb);
+    if use_native {
+        // Pure-Rust in-memory path: zero external CLIs, zero intermediate PNG disk round-trips.
+        let mut final_f32 = grade_image_in_memory(&rgb, &plan.lightcraft_settings);
+        drop(rgb);
 
-        if plan.lens_blur.use_depth_bands
-            && let Some(ref dm) = depth_map
+        if plan.lens_blur.enabled
+            && let Some(ref m) = refined_matte
         {
-            // Stream one blurred band at a time directly into `final_f32` (3x less peak RAM).
-            premultiply_fg(&mut final_f32, m);
-            let radii = [
-                plan.lens_blur.radius * 0.35,
-                plan.lens_blur.radius * 0.70,
-                plan.lens_blur.radius,
-            ];
-            for (band_idx, r) in radii.into_iter().enumerate() {
-                let bp = tmp_dir.path().join(format!("blur_{band_idx}.png"));
-                backend.render_lens_blur(&plate_path, &bp, &plan.lens_blur, r)?;
-                let band_img = F32Image::load_linear(&bp)?;
-                let _ = fs::remove_file(&bp);
-                accumulate_depth_band(&mut final_f32, &band_img, band_idx, m, dm, &plan.separation);
-            }
-        } else {
-            let p_blur = tmp_dir.path().join("blur_uniform.png");
-            backend.render_lens_blur(&plate_path, &p_blur, &plan.lens_blur, plan.lens_blur.radius)?;
-            let bg = F32Image::load_linear(&p_blur)?;
-            let _ = fs::remove_file(&p_blur);
-            final_f32 = composite_subject_over_bg(
-                &final_f32,
-                &bg,
-                None,
-                None,
-                m,
-                depth_map.as_ref(),
-                &plan.separation,
-            );
-        }
-    }
+            let plate_f32 = if plan.lens_blur.anti_halo {
+                let graded_rgb8 = final_f32.to_rgb8();
+                let m_full = m.resize_bilinear(graded_rgb8.width(), graded_rgb8.height());
+                let plate_rgb =
+                    build_anti_halo_plate(&graded_rgb8, &m_full, plan.lens_blur.hotspot_attenuation);
+                if debug {
+                    anti_halo_debug = Some(downscale_rgb(&plate_rgb, 512));
+                }
+                F32Image::from_rgb8_linear(&plate_rgb)
+            } else {
+                final_f32.clone()
+            };
 
-    // Optional per-region adjustments (sampled bilinearly from compact masks)
+            if plan.lens_blur.use_depth_bands
+                && let Some(ref dm) = depth_map
+            {
+                premultiply_fg(&mut final_f32, m);
+                let radii = [
+                    plan.lens_blur.radius * 0.35,
+                    plan.lens_blur.radius * 0.70,
+                    plan.lens_blur.radius,
+                ];
+                for (band_idx, r) in radii.into_iter().enumerate() {
+                    let band_img = lens_blur_in_memory(&plate_f32, &plan.lens_blur, r);
+                    accumulate_depth_band(&mut final_f32, &band_img, band_idx, m, dm, &plan.separation);
+                }
+            } else {
+                let bg = lens_blur_in_memory(&plate_f32, &plan.lens_blur, plan.lens_blur.radius);
+                final_f32 = composite_subject_over_bg(
+                    &final_f32,
+                    &bg,
+                    None,
+                    None,
+                    m,
+                    depth_map.as_ref(),
+                    &plan.separation,
+                );
+            }
+        }
+
+        finish_job_output(
+            src_path,
+            out_path,
+            stats,
+            recipe,
+            match_note,
+            refined_matte.as_ref(),
+            depth_map.as_ref(),
+            region_masks.as_ref(),
+            &plan,
+            &mut final_f32,
+            debug_source.as_ref(),
+            anti_halo_debug.as_ref(),
+            quality,
+        )
+    } else {
+        drop(rgb);
+        let tmp_dir = tempfile::tempdir().context("failed to create temp working directory")?;
+        let graded_png = tmp_dir.path().join("graded_16bit.png");
+        backend.render_grade(src_path, &graded_png, &plan.lightcraft_settings)?;
+
+        let mut final_f32 = F32Image::load_linear(&graded_png)?;
+        let _ = fs::remove_file(&graded_png);
+
+        if plan.lens_blur.enabled
+            && let Some(ref m) = refined_matte
+        {
+            let graded_rgb8 = final_f32.to_rgb8();
+            let plate_rgb = if plan.lens_blur.anti_halo {
+                let m_full = m.resize_bilinear(graded_rgb8.width(), graded_rgb8.height());
+                build_anti_halo_plate(&graded_rgb8, &m_full, plan.lens_blur.hotspot_attenuation)
+            } else {
+                graded_rgb8
+            };
+            let plate_path = tmp_dir.path().join("plate.png");
+            plate_rgb.save(&plate_path)?;
+            if debug {
+                anti_halo_debug = Some(downscale_rgb(&plate_rgb, 512));
+            }
+            drop(plate_rgb);
+
+            if plan.lens_blur.use_depth_bands
+                && let Some(ref dm) = depth_map
+            {
+                premultiply_fg(&mut final_f32, m);
+                let radii = [
+                    plan.lens_blur.radius * 0.35,
+                    plan.lens_blur.radius * 0.70,
+                    plan.lens_blur.radius,
+                ];
+                for (band_idx, r) in radii.into_iter().enumerate() {
+                    let bp = tmp_dir.path().join(format!("blur_{band_idx}.png"));
+                    backend.render_lens_blur(&plate_path, &bp, &plan.lens_blur, r)?;
+                    let band_img = F32Image::load_linear(&bp)?;
+                    let _ = fs::remove_file(&bp);
+                    accumulate_depth_band(&mut final_f32, &band_img, band_idx, m, dm, &plan.separation);
+                }
+            } else {
+                let p_blur = tmp_dir.path().join("blur_uniform.png");
+                backend.render_lens_blur(&plate_path, &p_blur, &plan.lens_blur, plan.lens_blur.radius)?;
+                let bg = F32Image::load_linear(&p_blur)?;
+                let _ = fs::remove_file(&p_blur);
+                final_f32 = composite_subject_over_bg(
+                    &final_f32,
+                    &bg,
+                    None,
+                    None,
+                    m,
+                    depth_map.as_ref(),
+                    &plan.separation,
+                );
+            }
+        }
+
+        finish_job_output(
+            src_path,
+            out_path,
+            stats,
+            recipe,
+            match_note,
+            refined_matte.as_ref(),
+            depth_map.as_ref(),
+            region_masks.as_ref(),
+            &plan,
+            &mut final_f32,
+            debug_source.as_ref(),
+            anti_halo_debug.as_ref(),
+            quality,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_job_output(
+    src_path: &Path,
+    out_path: &Path,
+    stats: &SceneStats,
+    recipe: &Recipe,
+    match_note: &str,
+    refined_matte: Option<&GrayMap>,
+    depth_map: Option<&GrayMap>,
+    region_masks: Option<&std::collections::BTreeMap<String, GrayMap>>,
+    plan: &ResolvedPlan,
+    final_f32: &mut F32Image,
+    debug_source: Option<&RgbImage>,
+    anti_halo_debug: Option<&RgbImage>,
+    quality: u8,
+) -> Result<()> {
     let mut region_report = Vec::new();
-    if let Some(ref masks) = region_masks {
-        region_report = apply_region_adjustments(&mut final_f32, &recipe.regions, masks);
+    if let Some(masks) = region_masks {
+        region_report = apply_region_adjustments(final_f32, &recipe.regions, masks);
     }
 
     final_f32.save_with_format(out_path, quality)?;
 
-    let warnings = collect_warnings(stats, refined_matte.as_ref(), &plan);
+    let warnings = collect_warnings(stats, refined_matte, plan);
     for w in &warnings {
         eprintln!("[qa] {}: {w}", src_path.display());
     }
@@ -779,15 +892,15 @@ fn render_cached_job(
         println!("Applied regions: {summary}");
     }
 
-    if let Some(ref dbg_src) = debug_source {
+    if let Some(dbg_src) = debug_source {
         let debug_path = out_path.with_extension("debug.png");
         let final_rgb8 = downscale_rgb(&final_f32.to_rgb8(), 512);
         write_debug_contact_sheet(
             &debug_path,
             dbg_src,
-            refined_matte.as_ref(),
-            depth_map.as_ref(),
-            anti_halo_debug.as_ref(),
+            refined_matte,
+            depth_map,
+            anti_halo_debug,
             &final_rgb8,
         )?;
         println!("Saved debug contact sheet: {}", debug_path.display());
