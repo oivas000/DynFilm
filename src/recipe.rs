@@ -378,6 +378,12 @@ pub struct RegionRule {
     pub sharpen: f32,
     /// Removes yellow cast and gently lifts luminance (`0.0..=1.0`, ideal for `teeth` and `whites`).
     pub whiten: f32,
+    /// Optional absolute target color as hex (`"#rrggbb"`) blended using luminance-preserving
+    /// Color mode (works identically regardless of the photo's starting hue).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_color: Option<String>,
+    /// Blend strength toward `target_color` (`0.0..=1.0`).
+    pub color_blend: f32,
     /// Overall blend opacity for this region rule (`0.0..=1.0`).
     pub strength: f32,
     /// Optional extra mask feather radius in pixels (`0.0..=24.0`).
@@ -404,6 +410,8 @@ impl Default for RegionRule {
             clarity: 0.0,
             sharpen: 0.0,
             whiten: 0.0,
+            target_color: None,
+            color_blend: 0.0,
             strength: 1.0,
             feather: 0.0,
             intersect: None,
@@ -425,6 +433,14 @@ impl RegionRule {
         self.clarity = finite_clamp(self.clarity, -0.6, 0.8, 0.0);
         self.sharpen = finite_clamp(self.sharpen, 0.0, 1.0, 0.0);
         self.whiten = finite_clamp(self.whiten, 0.0, 1.0, 0.0);
+        self.color_blend = finite_clamp(self.color_blend, 0.0, 1.0, 0.0);
+        self.target_color = self
+            .target_color
+            .as_deref()
+            .and_then(normalize_hex_color);
+        if self.target_color.is_none() {
+            self.color_blend = 0.0;
+        }
         self.strength = finite_clamp(self.strength, 0.0, 1.0, 1.0);
         self.feather = finite_clamp(self.feather, 0.0, 24.0, 0.0);
         self.intersect = self
@@ -451,7 +467,8 @@ impl RegionRule {
                 && self.dehaze < 1e-4
                 && self.clarity.abs() < 1e-4
                 && self.sharpen < 1e-4
-                && self.whiten < 1e-4)
+                && self.whiten < 1e-4
+                && (self.target_color.is_none() || self.color_blend < 1e-4))
     }
 
     pub fn blend(&self, other: &RegionRule, weight_self: f32) -> RegionRule {
@@ -470,6 +487,12 @@ impl RegionRule {
             clarity: lerp(self.clarity, other.clarity),
             sharpen: lerp(self.sharpen, other.sharpen),
             whiten: lerp(self.whiten, other.whiten),
+            target_color: if w >= 0.5 {
+                self.target_color.clone()
+            } else {
+                other.target_color.clone()
+            },
+            color_blend: lerp(self.color_blend, other.color_blend),
             strength: lerp(self.strength, other.strength),
             feather: lerp(self.feather, other.feather),
             intersect: if w >= 0.5 {
@@ -776,6 +799,8 @@ impl Recipe {
                     "clarity": { "type": "number", "minimum": -0.6, "maximum": 0.8 },
                     "sharpen": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "whiten": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "target_color": { "type": ["string", "null"] },
+                    "color_blend": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "feather": { "type": "number", "minimum": 0.0, "maximum": 24.0 },
                     "intersect": region_ref_schema,
@@ -898,6 +923,25 @@ impl Recipe {
     }
 }
 
+/// Validates and normalizes `"#rrggbb"` / `"rrggbb"` hex color strings to lowercase `"#rrggbb"`.
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("#{}", s.to_ascii_lowercase()))
+}
+
+/// Parses a normalized `"#rrggbb"` hex color into sRGB floats in `[0.0, 1.0]`.
+pub fn parse_hex_srgb(raw: &str) -> Option<[f32; 3]> {
+    let norm = normalize_hex_color(raw)?;
+    let h = &norm[1..];
+    let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32 / 255.0;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()? as f32 / 255.0;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()? as f32 / 255.0;
+    Some([r, g, b])
+}
+
 fn finite_clamp(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     if value.is_finite() {
         value.clamp(min, max)
@@ -1018,5 +1062,29 @@ mod tests {
         assert!(!r.regions.contains_key("eyes"));
         assert_eq!(r.optics.strength, 0.0);
         assert!(warnings.len() >= 3);
+    }
+
+    #[test]
+    fn normalizes_and_validates_target_color_hex() {
+        assert_eq!(
+            normalize_hex_color(" #8F2CFF "),
+            Some("#8f2cff".to_string())
+        );
+        assert_eq!(normalize_hex_color("2a8cff"), Some("#2a8cff".to_string()));
+        assert_eq!(normalize_hex_color("not-a-color"), None);
+        assert_eq!(normalize_hex_color("#fff"), None);
+        assert_eq!(parse_hex_srgb("#ff0080"), Some([1.0, 0.0, 128.0 / 255.0]));
+
+        let mut r = Recipe::default();
+        r.regions.insert(
+            "lips".to_string(),
+            RegionRule {
+                target_color: Some("bad".to_string()),
+                color_blend: 0.7,
+                ..Default::default()
+            },
+        );
+        r.validate_and_clamp();
+        assert!(!r.regions.contains_key("lips"));
     }
 }

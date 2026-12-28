@@ -843,6 +843,13 @@ pub fn apply_region_adjustments(
         let r_gain = (1.0 + temp_norm * 0.15).clamp(0.72, 1.32);
         let b_gain = (1.0 - temp_norm * 0.18).clamp(0.72, 1.32);
         let g_gain = (1.0 - (rule.tint_shift / 120.0)).clamp(0.78, 1.25);
+        let target_srgb = if rule.color_blend > 1e-4 {
+            rule.target_color
+                .as_deref()
+                .and_then(crate::recipe::parse_hex_srgb)
+        } else {
+            None
+        };
 
         let inv_w = if w > 1 { 1.0 / (w - 1) as f32 } else { 0.0 };
         let inv_h = if h > 1 { 1.0 / (h - 1) as f32 } else { 0.0 };
@@ -926,6 +933,18 @@ pub fn apply_region_adjustments(
                 b = l + (b - l) * sat_mult;
             }
 
+            // Optional absolute target color (luminance-preserving Color blend mode)
+            if let Some([tr, tg, tb]) = target_srgb {
+                let cb = rule.color_blend.clamp(0.0, 1.0);
+                let rs = linear_to_srgb(r.clamp(0.0, 1.0));
+                let gs = linear_to_srgb(g.clamp(0.0, 1.0));
+                let bs = linear_to_srgb(b.clamp(0.0, 1.0));
+                let [cr, cg, cb_col] = blend_color_preserve_luma([rs, gs, bs], [tr, tg, tb]);
+                r = crate::analyze::srgb_to_linear(rs * (1.0 - cb) + cr * cb);
+                g = crate::analyze::srgb_to_linear(gs * (1.0 - cb) + cg * cb);
+                b = crate::analyze::srgb_to_linear(bs * (1.0 - cb) + cb_col * cb);
+            }
+
             // Clarity & Sharpening (luminance-preserving unsharp mask)
             let base_l = rgb_luma(src[0], src[1], src[2]);
             let mut delta_l = 0.0f32;
@@ -1000,6 +1019,32 @@ fn box_blur_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Photoshop-style luminance-preserving Color blend in sRGB: applies the hue and chroma of
+/// `target` while keeping the exact luminance of `base` (gamut-clipped smoothly to `[0, 1]`).
+fn blend_color_preserve_luma(base: [f32; 3], target: [f32; 3]) -> [f32; 3] {
+    let base_l = rgb_luma(base[0], base[1], base[2]);
+    let tgt_l = rgb_luma(target[0], target[1], target[2]);
+    let mut r = target[0] + (base_l - tgt_l);
+    let mut g = target[1] + (base_l - tgt_l);
+    let mut b = target[2] + (base_l - tgt_l);
+
+    let min_c = r.min(g).min(b);
+    let max_c = r.max(g).max(b);
+    if min_c < 0.0 && (base_l - min_c) > 1e-6 {
+        let s = base_l / (base_l - min_c);
+        r = base_l + (r - base_l) * s;
+        g = base_l + (g - base_l) * s;
+        b = base_l + (b - base_l) * s;
+    }
+    if max_c > 1.0 && (max_c - base_l) > 1e-6 {
+        let s = (1.0 - base_l) / (max_c - base_l);
+        r = base_l + (r - base_l) * s;
+        g = base_l + (g - base_l) * s;
+        b = base_l + (b - base_l) * s;
+    }
+    [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -1108,6 +1153,39 @@ mod tests {
         let m = resolve_single_mask("foliage", &img, None, None, &raw).unwrap();
         assert!(m.data[0] < 0.05, "yellow tooth must not be foliage, got {}", m.data[0]);
         assert!(m.data[1] > 0.9, "green leaf must stay foliage, got {}", m.data[1]);
+    }
+
+    #[test]
+    fn target_color_converges_different_starting_hues_while_preserving_luma() {
+        // Two very different starting hues (red and green) at the same brightness.
+        let mut img = F32Image {
+            width: 2,
+            height: 1,
+            data: vec![[0.6, 0.1, 0.1], [0.1, 0.5, 0.15]],
+        };
+        let l0_before = rgb_luma(img.data[0][0], img.data[0][1], img.data[0][2]);
+        let l1_before = rgb_luma(img.data[1][0], img.data[1][1], img.data[1][2]);
+        let mut masks = BTreeMap::new();
+        masks.insert("lips".to_string(), GrayMap::new(2, 1, vec![1.0, 1.0]));
+        let mut rules = BTreeMap::new();
+        rules.insert(
+            "lips".to_string(),
+            RegionRule {
+                target_color: Some("#8f2cff".to_string()),
+                color_blend: 1.0,
+                ..Default::default()
+            },
+        );
+        apply_region_adjustments(&mut img, &rules, &masks);
+        // Both pixels now share a purple-dominant signature (B > R > G).
+        for px in &img.data {
+            assert!(px[2] > px[0] && px[0] > px[1], "expected purple pixel, got {px:?}");
+        }
+        // Brightness order preserved (relative luminance close to original).
+        let l0_after = rgb_luma(img.data[0][0], img.data[0][1], img.data[0][2]);
+        let l1_after = rgb_luma(img.data[1][0], img.data[1][1], img.data[1][2]);
+        assert!((l0_after - l0_before).abs() < 0.08);
+        assert!((l1_after - l1_before).abs() < 0.08);
     }
 
     #[test]

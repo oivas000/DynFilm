@@ -201,12 +201,11 @@ pub fn grade_image_in_memory(src_rgb: &RgbImage, settings: &Value) -> F32Image {
                 bs = ((ml + (bs - ml) * sm) * lm).clamp(0.0, 1.0);
             }
 
-            // Split toning (shadow/highlight tint wheels; fade out near pure black to avoid blue/color specks)
+            // Split toning (luminance-proportional so near-black shadows never clip into neon color specks)
             let pl = rgb_luma(rs, gs, bs);
             if sh_sat > 1e-4 || sh_lum.abs() > 1e-4 {
-                let toe = ((pl - 0.02) / 0.12).clamp(0.0, 1.0);
-                let toe_smooth = toe * toe * (3.0 - 2.0 * toe);
-                let sw = (1.0 - pl).powi(2) * toe_smooth;
+                let lum_guard = (pl / 0.30).clamp(0.0, 1.0);
+                let sw = (1.0 - pl).powi(2) * lum_guard;
                 let t = sh_sat * 0.32 * sw;
                 rs = (rs + (sh_r - 0.5) * t + sh_lum * 0.08 * sw).clamp(0.0, 1.0);
                 gs = (gs + (sh_g - 0.5) * t + sh_lum * 0.08 * sw).clamp(0.0, 1.0);
@@ -595,5 +594,19 @@ mod tests {
         let out = lens_blur_in_memory(&img, &params, 5.0);
         // Pixel just outside bright square should brighten from bokeh spill.
         assert!(out.data[16 * 32 + 10][0] > 0.15);
+    }
+
+    #[test]
+    fn shadow_split_tone_does_not_turn_near_black_neon_blue() {
+        let img = RgbImage::from_pixel(4, 4, Rgb([6, 6, 6]));
+        let settings = json!({
+            "wb": { "mode": "custom", "temp": 6500.0, "tint": 0.0 },
+            "light": { "exposure": 0.0, "contrast": 0.0, "highlights": 0.0, "shadows": 0.0, "whites": 0.0, "blacks": 0.0 },
+            "color": { "vibrance": 30.0, "saturation": 20.0 },
+            "grading": { "shadows": { "hue": 220.0, "sat": 35.0, "lum": 0.0 } }
+        });
+        let out = grade_image_in_memory(&img, &settings);
+        let px = out.data[0];
+        assert!(px[2] < 0.008, "near-black pixel should stay dark/neutral, got {px:?}");
     }
 }
