@@ -1,0 +1,691 @@
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::Path;
+
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Recipe {
+    pub schema_version: u32,
+    pub name: String,
+    pub scene: SceneMeta,
+    pub wb: WbRecipe,
+    pub tone: ToneRecipe,
+    pub color: ColorRecipe,
+    pub separation: SeparationRecipe,
+    pub optics: OpticsRecipe,
+    pub detail: DetailRecipe,
+}
+
+impl Default for Recipe {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            name: "Balanced Adaptive".to_string(),
+            scene: SceneMeta::default(),
+            wb: WbRecipe::default(),
+            tone: ToneRecipe::default(),
+            color: ColorRecipe::default(),
+            separation: SeparationRecipe::default(),
+            optics: OpticsRecipe::default(),
+            detail: DetailRecipe::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SceneMeta {
+    pub tags: Vec<String>,
+    pub description: String,
+    /// Optional normalized embedding vector generated offline by a scene encoder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<Vec<f32>>,
+}
+
+impl Default for SceneMeta {
+    fn default() -> Self {
+        Self {
+            tags: vec!["general".to_string()],
+            description: "General adaptive photographic look".to_string(),
+            embedding: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WbStrategy {
+    #[default]
+    AutoNeutralize,
+    PreserveMood,
+    FixedOffset,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WbRecipe {
+    pub strategy: WbStrategy,
+    /// How strongly to correct detected color cast (`0.0..=1.0`).
+    pub strength: f32,
+    /// Maximum allowed Kelvin shift (`0.0..=4000.0`).
+    pub max_shift_k: f32,
+    /// Deliberate warmth/coolness bias applied after neutralization (`-2000.0..=2000.0`).
+    pub bias_k: f32,
+    /// Deliberate tint bias (`-60.0..=60.0`).
+    pub bias_tint: f32,
+}
+
+impl Default for WbRecipe {
+    fn default() -> Self {
+        Self {
+            strategy: WbStrategy::AutoNeutralize,
+            strength: 0.55,
+            max_shift_k: 1400.0,
+            bias_k: 0.0,
+            bias_tint: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContrastFeel {
+    Flat,
+    Soft,
+    #[default]
+    Balanced,
+    Punchy,
+    Dramatic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ToneRecipe {
+    /// Target luminance at the 5th percentile (`0.0..=0.25`).
+    pub black_p05_target: f32,
+    /// Target median luminance (`0.15..=0.80`), optional override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mid_p50_target: Option<f32>,
+    /// Ceiling luminance for the 99.5th percentile (`0.65..=1.0`).
+    pub highlight_p995_ceiling: f32,
+    pub contrast_feel: ContrastFeel,
+    /// How aggressively to protect shadow detail (`0.0..=1.0`).
+    pub preserve_shadow_detail: f32,
+    /// Strength of haze/dehaze removal when lifted shadows are detected (`0.0..=1.0`).
+    pub dehaze_strength: f32,
+}
+
+impl Default for ToneRecipe {
+    fn default() -> Self {
+        Self {
+            black_p05_target: 0.04,
+            mid_p50_target: None,
+            highlight_p995_ceiling: 0.90,
+            contrast_feel: ContrastFeel::Balanced,
+            preserve_shadow_detail: 0.55,
+            dehaze_strength: 0.35,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SplitTone {
+    /// Hue in degrees (`0.0..=360.0`).
+    pub hue: f32,
+    /// Normalized strength (`0.0..=1.0`).
+    pub strength: f32,
+    /// Optional luminance shift (`-100.0..=100.0`).
+    pub lum: f32,
+}
+
+impl Default for SplitTone {
+    fn default() -> Self {
+        Self {
+            hue: 0.0,
+            strength: 0.0,
+            lum: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ColorRecipe {
+    pub protect_skin: bool,
+    /// Reduces yellow-tinted white/cream cast (`0.0..=1.0`).
+    pub clean_yellow_whites: f32,
+    /// Vibrance boost (`-50.0..=80.0`).
+    pub vibrance_boost: f32,
+    /// Global saturation delta (`-100.0..=50.0`).
+    pub saturation_bias: f32,
+    pub shadow_split: SplitTone,
+    pub highlight_split: SplitTone,
+    /// Optional vignette strength (`-60.0..=20.0`, negative darkens edges).
+    pub vignette: f32,
+}
+
+impl Default for ColorRecipe {
+    fn default() -> Self {
+        Self {
+            protect_skin: true,
+            clean_yellow_whites: 0.30,
+            vibrance_boost: 18.0,
+            saturation_bias: 0.0,
+            shadow_split: SplitTone::default(),
+            highlight_split: SplitTone::default(),
+            vignette: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SeparationRecipe {
+    /// Exposure shift on background relative to subject (`-2.0..=1.0` EV).
+    pub bg_exposure_ev: f32,
+    /// Temperature shift on background relative to subject (`-2000.0..=2000.0` K).
+    pub bg_temp_shift_k: f32,
+    /// Saturation multiplier delta for background (`-0.6..=0.4`).
+    pub bg_sat_shift: f32,
+}
+
+impl Default for SeparationRecipe {
+    fn default() -> Self {
+        Self {
+            bg_exposure_ev: 0.0,
+            bg_temp_shift_k: 0.0,
+            bg_sat_shift: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OpticsMode {
+    None,
+    #[default]
+    UniformBokeh,
+    DepthBokeh,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OpticsRecipe {
+    pub mode: OpticsMode,
+    /// Normalized blur strength (`0.0..=1.0`).
+    pub strength: f32,
+    /// Aperture blade count (`3..=8`, mapped to PhotoCraft aperture shape).
+    pub blades: u8,
+    /// Aperture blade curvature (`0.0..=100.0`).
+    pub blade_curvature: f32,
+    /// Specular highlight threshold (`0.0..=1.0`).
+    pub specular_threshold: f32,
+    /// Specular highlight boost (`0.0..=1.0`).
+    pub specular_boost: f32,
+    /// Pre-blur hotspot attenuation on background plate (`0.0..=0.8`).
+    pub hotspot_attenuation: f32,
+    pub anti_halo: bool,
+}
+
+impl Default for OpticsRecipe {
+    fn default() -> Self {
+        Self {
+            mode: OpticsMode::DepthBokeh,
+            strength: 0.55,
+            blades: 8,
+            blade_curvature: 90.0,
+            specular_threshold: 0.78,
+            specular_boost: 0.22,
+            hotspot_attenuation: 0.22,
+            anti_halo: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DetailRecipe {
+    /// Mild film grain amount (`0.0..=60.0`).
+    pub grain_amount: f32,
+    /// Clarity / micro-contrast (`-40.0..=60.0`).
+    pub clarity: f32,
+    /// Texture adjustment (`-40.0..=60.0`).
+    pub texture: f32,
+    /// Output sharpening amount (`0.0..=80.0`).
+    pub sharpen: f32,
+}
+
+impl Default for DetailRecipe {
+    fn default() -> Self {
+        Self {
+            grain_amount: 0.0,
+            clarity: 8.0,
+            texture: 4.0,
+            sharpen: 12.0,
+        }
+    }
+}
+
+impl Recipe {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read recipe file {}", path.display()))?;
+        let trimmed = raw.trim_start();
+        let mut recipe: Recipe = if trimmed.starts_with('{')
+            || path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            serde_json::from_str(&raw)
+                .with_context(|| format!("failed to parse JSON recipe {}", path.display()))?
+        } else {
+            toml::from_str(&raw)
+                .with_context(|| format!("failed to parse TOML recipe {}", path.display()))?
+        };
+        recipe.validate_and_clamp();
+        Ok(recipe)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+        let mut clean = self.clone();
+        clean.validate_and_clamp();
+        let is_toml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        let encoded = if is_toml {
+            toml::to_string_pretty(&clean).context("failed to serialize recipe as TOML")?
+        } else {
+            serde_json::to_string_pretty(&clean).context("failed to serialize recipe as JSON")?
+        };
+        fs::write(path, encoded)
+            .with_context(|| format!("failed to write recipe file {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Clamps every numerical parameter into safe bounds and repairs malformed fields.
+    pub fn validate_and_clamp(&mut self) {
+        self.schema_version = CURRENT_SCHEMA_VERSION;
+        let trimmed_name = self.name.trim();
+        if trimmed_name.is_empty() {
+            self.name = "Untitled Look".to_string();
+        } else {
+            self.name = trimmed_name.chars().take(80).collect();
+        }
+        self.scene.tags = self
+            .scene
+            .tags
+            .iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .take(12)
+            .collect();
+        if self.scene.tags.is_empty() {
+            self.scene.tags.push("general".to_string());
+        }
+
+        self.wb.strength = finite_clamp(self.wb.strength, 0.0, 1.0, 0.55);
+        self.wb.max_shift_k = finite_clamp(self.wb.max_shift_k, 0.0, 4000.0, 1400.0);
+        self.wb.bias_k = finite_clamp(self.wb.bias_k, -2000.0, 2000.0, 0.0);
+        self.wb.bias_tint = finite_clamp(self.wb.bias_tint, -60.0, 60.0, 0.0);
+
+        self.tone.black_p05_target = finite_clamp(self.tone.black_p05_target, 0.0, 0.25, 0.04);
+        self.tone.mid_p50_target = self
+            .tone
+            .mid_p50_target
+            .map(|v| finite_clamp(v, 0.15, 0.80, 0.45));
+        self.tone.highlight_p995_ceiling =
+            finite_clamp(self.tone.highlight_p995_ceiling, 0.65, 1.0, 0.90);
+        if self.tone.highlight_p995_ceiling <= self.tone.black_p05_target + 0.25 {
+            self.tone.highlight_p995_ceiling = (self.tone.black_p05_target + 0.40).min(1.0);
+        }
+        self.tone.preserve_shadow_detail =
+            finite_clamp(self.tone.preserve_shadow_detail, 0.0, 1.0, 0.55);
+        self.tone.dehaze_strength = finite_clamp(self.tone.dehaze_strength, 0.0, 1.0, 0.35);
+
+        self.color.clean_yellow_whites =
+            finite_clamp(self.color.clean_yellow_whites, 0.0, 1.0, 0.30);
+        self.color.vibrance_boost = finite_clamp(self.color.vibrance_boost, -50.0, 80.0, 18.0);
+        self.color.saturation_bias = finite_clamp(self.color.saturation_bias, -100.0, 50.0, 0.0);
+        self.color.shadow_split.hue = wrap_hue(self.color.shadow_split.hue);
+        self.color.shadow_split.strength =
+            finite_clamp(self.color.shadow_split.strength, 0.0, 1.0, 0.0);
+        self.color.shadow_split.lum = finite_clamp(self.color.shadow_split.lum, -100.0, 100.0, 0.0);
+        self.color.highlight_split.hue = wrap_hue(self.color.highlight_split.hue);
+        self.color.highlight_split.strength =
+            finite_clamp(self.color.highlight_split.strength, 0.0, 1.0, 0.0);
+        self.color.highlight_split.lum =
+            finite_clamp(self.color.highlight_split.lum, -100.0, 100.0, 0.0);
+        self.color.vignette = finite_clamp(self.color.vignette, -60.0, 20.0, 0.0);
+
+        self.separation.bg_exposure_ev =
+            finite_clamp(self.separation.bg_exposure_ev, -2.0, 1.0, 0.0);
+        self.separation.bg_temp_shift_k =
+            finite_clamp(self.separation.bg_temp_shift_k, -2000.0, 2000.0, 0.0);
+        self.separation.bg_sat_shift = finite_clamp(self.separation.bg_sat_shift, -0.6, 0.4, 0.0);
+
+        self.optics.strength = finite_clamp(self.optics.strength, 0.0, 1.0, 0.55);
+        self.optics.blades = self.optics.blades.clamp(3, 8);
+        self.optics.blade_curvature = finite_clamp(self.optics.blade_curvature, 0.0, 100.0, 90.0);
+        self.optics.specular_threshold =
+            finite_clamp(self.optics.specular_threshold, 0.0, 1.0, 0.78);
+        self.optics.specular_boost = finite_clamp(self.optics.specular_boost, 0.0, 1.0, 0.22);
+        self.optics.hotspot_attenuation =
+            finite_clamp(self.optics.hotspot_attenuation, 0.0, 0.8, 0.22);
+
+        self.detail.grain_amount = finite_clamp(self.detail.grain_amount, 0.0, 60.0, 0.0);
+        self.detail.clarity = finite_clamp(self.detail.clarity, -40.0, 60.0, 8.0);
+        self.detail.texture = finite_clamp(self.detail.texture, -40.0, 60.0, 4.0);
+        self.detail.sharpen = finite_clamp(self.detail.sharpen, 0.0, 80.0, 12.0);
+    }
+
+    /// Deep-merges a JSON patch (RFC 7396 merge-patch semantics) into this recipe and validates.
+    pub fn apply_json_patch(&self, patch: &Value) -> Result<Self> {
+        let mut base = serde_json::to_value(self).context("failed to serialize base recipe")?;
+        if !patch.is_object() {
+            bail!("recipe patch must be a JSON object");
+        }
+        merge_json(&mut base, patch);
+        let mut updated: Recipe =
+            serde_json::from_value(base).context("patched recipe failed schema validation")?;
+        updated.validate_and_clamp();
+        Ok(updated)
+    }
+
+    /// Linearly blends two recipes using `weight` for `self` and `1.0 - weight` for `other`.
+    pub fn blend(&self, other: &Recipe, weight: f32) -> Recipe {
+        let w = weight.clamp(0.0, 1.0);
+        let iw = 1.0 - w;
+        let lerp = |a: f32, b: f32| a * w + b * iw;
+        let mut out = if w >= 0.5 {
+            self.clone()
+        } else {
+            other.clone()
+        };
+        out.name = format!("{} + {}", self.name, other.name);
+        out.wb.strength = lerp(self.wb.strength, other.wb.strength);
+        out.wb.max_shift_k = lerp(self.wb.max_shift_k, other.wb.max_shift_k);
+        out.wb.bias_k = lerp(self.wb.bias_k, other.wb.bias_k);
+        out.wb.bias_tint = lerp(self.wb.bias_tint, other.wb.bias_tint);
+        out.tone.black_p05_target = lerp(self.tone.black_p05_target, other.tone.black_p05_target);
+        out.tone.highlight_p995_ceiling = lerp(
+            self.tone.highlight_p995_ceiling,
+            other.tone.highlight_p995_ceiling,
+        );
+        out.tone.preserve_shadow_detail = lerp(
+            self.tone.preserve_shadow_detail,
+            other.tone.preserve_shadow_detail,
+        );
+        out.tone.dehaze_strength = lerp(self.tone.dehaze_strength, other.tone.dehaze_strength);
+        out.color.clean_yellow_whites =
+            lerp(self.color.clean_yellow_whites, other.color.clean_yellow_whites);
+        out.color.vibrance_boost = lerp(self.color.vibrance_boost, other.color.vibrance_boost);
+        out.color.saturation_bias = lerp(self.color.saturation_bias, other.color.saturation_bias);
+        out.color.shadow_split.hue =
+            lerp_hue(self.color.shadow_split.hue, other.color.shadow_split.hue, w);
+        out.color.shadow_split.strength = lerp(
+            self.color.shadow_split.strength,
+            other.color.shadow_split.strength,
+        );
+        out.color.highlight_split.hue = lerp_hue(
+            self.color.highlight_split.hue,
+            other.color.highlight_split.hue,
+            w,
+        );
+        out.color.highlight_split.strength = lerp(
+            self.color.highlight_split.strength,
+            other.color.highlight_split.strength,
+        );
+        out.color.vignette = lerp(self.color.vignette, other.color.vignette);
+        out.separation.bg_exposure_ev =
+            lerp(self.separation.bg_exposure_ev, other.separation.bg_exposure_ev);
+        out.separation.bg_temp_shift_k = lerp(
+            self.separation.bg_temp_shift_k,
+            other.separation.bg_temp_shift_k,
+        );
+        out.separation.bg_sat_shift =
+            lerp(self.separation.bg_sat_shift, other.separation.bg_sat_shift);
+        out.optics.strength = lerp(self.optics.strength, other.optics.strength);
+        out.optics.blade_curvature = lerp(self.optics.blade_curvature, other.optics.blade_curvature);
+        out.optics.specular_threshold = lerp(
+            self.optics.specular_threshold,
+            other.optics.specular_threshold,
+        );
+        out.optics.specular_boost = lerp(self.optics.specular_boost, other.optics.specular_boost);
+        out.optics.hotspot_attenuation = lerp(
+            self.optics.hotspot_attenuation,
+            other.optics.hotspot_attenuation,
+        );
+        out.detail.grain_amount = lerp(self.detail.grain_amount, other.detail.grain_amount);
+        out.detail.clarity = lerp(self.detail.clarity, other.detail.clarity);
+        out.detail.texture = lerp(self.detail.texture, other.detail.texture);
+        out.detail.sharpen = lerp(self.detail.sharpen, other.detail.sharpen);
+        out.validate_and_clamp();
+        out
+    }
+
+    pub fn json_schema() -> Value {
+        json!({
+            "type": "object",
+            "required": ["name", "scene", "wb", "tone", "color", "separation", "optics", "detail"],
+            "additionalProperties": false,
+            "properties": {
+                "schema_version": { "type": "integer", "enum": [1] },
+                "name": { "type": "string" },
+                "scene": {
+                    "type": "object",
+                    "required": ["tags", "description"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "tags": { "type": "array", "items": { "type": "string" } },
+                        "description": { "type": "string" }
+                    }
+                },
+                "wb": {
+                    "type": "object",
+                    "required": ["strategy", "strength", "max_shift_k", "bias_k"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "strategy": { "type": "string", "enum": ["auto_neutralize", "preserve_mood", "fixed_offset"] },
+                        "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "max_shift_k": { "type": "number", "minimum": 0.0, "maximum": 4000.0 },
+                        "bias_k": { "type": "number", "minimum": -2000.0, "maximum": 2000.0 },
+                        "bias_tint": { "type": "number", "minimum": -60.0, "maximum": 60.0 }
+                    }
+                },
+                "tone": {
+                    "type": "object",
+                    "required": ["black_p05_target", "highlight_p995_ceiling", "contrast_feel", "preserve_shadow_detail"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "black_p05_target": { "type": "number", "minimum": 0.0, "maximum": 0.25 },
+                        "mid_p50_target": { "type": ["number", "null"], "minimum": 0.15, "maximum": 0.80 },
+                        "highlight_p995_ceiling": { "type": "number", "minimum": 0.65, "maximum": 1.0 },
+                        "contrast_feel": { "type": "string", "enum": ["flat", "soft", "balanced", "punchy", "dramatic"] },
+                        "preserve_shadow_detail": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "dehaze_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                    }
+                },
+                "color": {
+                    "type": "object",
+                    "required": ["protect_skin", "clean_yellow_whites", "vibrance_boost", "shadow_split", "highlight_split"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "protect_skin": { "type": "boolean" },
+                        "clean_yellow_whites": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "vibrance_boost": { "type": "number", "minimum": -50.0, "maximum": 80.0 },
+                        "saturation_bias": { "type": "number", "minimum": -100.0, "maximum": 50.0 },
+                        "shadow_split": {
+                            "type": "object",
+                            "required": ["hue", "strength"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
+                                "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                "lum": { "type": "number", "minimum": -100.0, "maximum": 100.0 }
+                            }
+                        },
+                        "highlight_split": {
+                            "type": "object",
+                            "required": ["hue", "strength"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
+                                "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                "lum": { "type": "number", "minimum": -100.0, "maximum": 100.0 }
+                            }
+                        },
+                        "vignette": { "type": "number", "minimum": -60.0, "maximum": 20.0 }
+                    }
+                },
+                "separation": {
+                    "type": "object",
+                    "required": ["bg_exposure_ev", "bg_temp_shift_k"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "bg_exposure_ev": { "type": "number", "minimum": -2.0, "maximum": 1.0 },
+                        "bg_temp_shift_k": { "type": "number", "minimum": -2000.0, "maximum": 2000.0 },
+                        "bg_sat_shift": { "type": "number", "minimum": -0.6, "maximum": 0.4 }
+                    }
+                },
+                "optics": {
+                    "type": "object",
+                    "required": ["mode", "strength", "blades", "blade_curvature", "specular_threshold", "specular_boost", "hotspot_attenuation", "anti_halo"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["none", "uniform_bokeh", "depth_bokeh"] },
+                        "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "blades": { "type": "integer", "minimum": 3, "maximum": 8 },
+                        "blade_curvature": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                        "specular_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "specular_boost": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "hotspot_attenuation": { "type": "number", "minimum": 0.0, "maximum": 0.8 },
+                        "anti_halo": { "type": "boolean" }
+                    }
+                },
+                "detail": {
+                    "type": "object",
+                    "required": ["grain_amount", "clarity", "texture", "sharpen"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "grain_amount": { "type": "number", "minimum": 0.0, "maximum": 60.0 },
+                        "clarity": { "type": "number", "minimum": -40.0, "maximum": 60.0 },
+                        "texture": { "type": "number", "minimum": -40.0, "maximum": 60.0 },
+                        "sharpen": { "type": "number", "minimum": 0.0, "maximum": 80.0 }
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn finite_clamp(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+fn wrap_hue(h: f32) -> f32 {
+    if !h.is_finite() {
+        return 0.0;
+    }
+    let m = h % 360.0;
+    if m < 0.0 { m + 360.0 } else { m }
+}
+
+fn lerp_hue(a: f32, b: f32, weight_a: f32) -> f32 {
+    let mut diff = a - b;
+    if diff > 180.0 {
+        diff -= 360.0;
+    } else if diff < -180.0 {
+        diff += 360.0;
+    }
+    wrap_hue(b + diff * weight_a)
+}
+
+fn merge_json(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(t), Value::Object(p)) => {
+            for (k, v) in p {
+                if v.is_null() {
+                    t.remove(k);
+                } else {
+                    match t.get_mut(k) {
+                        Some(existing) => merge_json(existing, v),
+                        None => {
+                            t.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        (t, p) => *t = p.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_extreme_values() {
+        let mut r = Recipe::default();
+        r.wb.strength = 5.0;
+        r.wb.max_shift_k = -100.0;
+        r.wb.bias_k = f32::NAN;
+        r.tone.black_p05_target = 0.24;
+        r.tone.highlight_p995_ceiling = 0.30;
+        r.optics.blades = 12;
+        r.color.shadow_split.hue = -30.0;
+        r.validate_and_clamp();
+
+        assert_eq!(r.wb.strength, 1.0);
+        assert_eq!(r.wb.max_shift_k, 0.0);
+        assert_eq!(r.wb.bias_k, 0.0);
+        assert!(r.tone.highlight_p995_ceiling > r.tone.black_p05_target + 0.25);
+        assert_eq!(r.optics.blades, 8);
+        assert!((r.color.shadow_split.hue - 330.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn json_patch_merges_nested_fields() {
+        let base = Recipe::default();
+        let patch = json!({
+            "name": "Cooler Night",
+            "wb": { "bias_k": -300.0 },
+            "optics": { "strength": 0.9 }
+        });
+        let patched = base.apply_json_patch(&patch).unwrap();
+        assert_eq!(patched.name, "Cooler Night");
+        assert_eq!(patched.wb.bias_k, -300.0);
+        assert_eq!(patched.wb.strength, base.wb.strength);
+        assert_eq!(patched.optics.strength, 0.9);
+    }
+
+    #[test]
+    fn round_trips_json_and_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Recipe::default();
+        r.name = "Test Look".to_string();
+        let json_path = dir.path().join("look.dynfilm");
+        let toml_path = dir.path().join("look.toml");
+        r.save(&json_path).unwrap();
+        r.save(&toml_path).unwrap();
+        assert_eq!(Recipe::load(&json_path).unwrap(), r);
+        assert_eq!(Recipe::load(&toml_path).unwrap(), r);
+    }
+}

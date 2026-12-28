@@ -1,0 +1,28 @@
+[package]
+name = "dynfilm"
+version = "0.1.0"
+edition = "2024"
+description = "Offline adaptive photo grading and optical bokeh CLI driven by intent-based recipes"
+license = "MIT"
+
+[features]
+default = ["onnx"]
+onnx = ["dep:ort"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+fast_image_resize = "6.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
+jpeg-encoder = "0.7"
+kamadak-exif = "0.6"
+ort = { version = "=2.0.0-rc.15", optional = true, features = ["download-binaries", "tls-rustls"] }
+palette = "0.7"
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3.27"
+thiserror = "2"
+toml = "1.2"
+ureq = { version = "3", features = ["json"] }
