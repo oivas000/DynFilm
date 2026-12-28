@@ -204,14 +204,14 @@ fn cmd_design(
 ) -> Result<()> {
     // Auto-append `.dynfilm` when the caller omits a file extension (e.g. `-o ./rare-view`).
     let output_path = ensure_recipe_extension(output);
-    let result_recipe = if let Some(ref img_path) = from_image {
+    let (result_recipe, warnings) = if let Some(ref img_path) = from_image {
         let rgb = load_oriented_rgb(img_path)?;
         let stats = analyze_image(&rgb);
         let name = img_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("Reference Look");
-        design_from_image_stats(name, &stats)
+        (design_from_image_stats(name, &stats), Vec::new())
     } else if let Some(change) = refine {
         let base_path =
             recipe_path.context("--refine requires -f <existing.dynfilm>")?;
@@ -222,7 +222,7 @@ fn cmd_design(
         refine_with_llm(cfg, &base, &change)?
     } else if let Some(text) = prompt {
         if no_llm {
-            design_from_keywords(&text)
+            (design_from_keywords(&text), Vec::new())
         } else {
             design_with_llm(cfg, &text)?
         }
@@ -230,8 +230,19 @@ fn cmd_design(
         bail!("provide a prompt, --refine with -f, or --from-image");
     };
 
+    for w in &warnings {
+        eprintln!("[design-warn] {w}");
+    }
     result_recipe.save(&output_path)?;
-    println!("Saved recipe \"{}\" to {}", result_recipe.name, output_path.display());
+    let region_keys: Vec<&str> = result_recipe.regions.keys().map(String::as_str).collect();
+    println!(
+        "Saved recipe \"{}\" to {} (optics={:?}, bg_sat_shift={:+.2}, regions=[{}])",
+        result_recipe.name,
+        output_path.display(),
+        result_recipe.optics.mode,
+        result_recipe.separation.bg_sat_shift,
+        region_keys.join(", ")
+    );
     Ok(())
 }
 

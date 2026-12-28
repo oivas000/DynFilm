@@ -7,6 +7,82 @@ use std::path::Path;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+pub const CANONICAL_REGION_KEYS: &[&str] = &[
+    "background",
+    "far_bg",
+    "near_bg",
+    "sky",
+    "night_sky",
+    "clouds",
+    "water",
+    "foliage",
+    "mountain",
+    "sand",
+    "ground",
+    "buildings",
+    "vehicles",
+    "animals",
+    "food",
+    "lights",
+    "shadows",
+    "midtones",
+    "highlights",
+    "hotspots",
+    "whites",
+    "subject",
+    "clothing",
+    "hat",
+    "hair",
+    "neck",
+    "face",
+    "skin",
+    "eyebrows",
+    "eyes",
+    "lips",
+    "mouth",
+    "teeth",
+];
+
+/// Normalizes a region key or common synonym into its canonical key, or `None` if unknown.
+pub fn canonicalize_region_key(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    let key = match norm.as_str() {
+        "bg" | "back_ground" => "background",
+        "fg" | "foreground" | "main_subject" | "person" => "subject",
+        "far_background" | "distant_bg" => "far_bg",
+        "near_background" => "near_bg",
+        "nightsky" | "dark_sky" => "night_sky",
+        "cloud" => "clouds",
+        "greenery" | "greenary" | "trees" | "tree" | "plants" | "plant" | "grass" | "leaves"
+        | "nature" | "vegetation" => "foliage",
+        "mountains" | "hill" | "hills" | "rock" | "rocks" => "mountain",
+        "beach" | "desert" => "sand",
+        "road" | "street" | "sidewalk" | "path" | "earth" | "dirt" => "ground",
+        "building" | "architecture" | "house" | "houses" => "buildings",
+        "vehicle" | "car" | "cars" | "bus" | "truck" | "bike" | "boat" => "vehicles",
+        "animal" | "pet" | "pets" | "dog" | "cat" => "animals",
+        "light" | "lamp" | "lamps" | "streetlight" => "lights",
+        "shadow" => "shadows",
+        "midtone" => "midtones",
+        "highlight" => "highlights",
+        "hotspot" => "hotspots",
+        "white" | "cream" | "creams" => "whites",
+        "cloth" | "cloths" | "clothes" | "shirt" | "dress" | "jacket" | "coat" | "outfit"
+        | "apparel" => "clothing",
+        "hats" | "cap" | "headwear" => "hat",
+        "hairs" => "hair",
+        "faces" | "head" => "face",
+        "skin_tone" | "skintone" | "skin_tones" => "skin",
+        "eyebrow" | "brow" | "brows" => "eyebrows",
+        "eye" | "iris" => "eyes",
+        "lip" => "lips",
+        "inner_mouth" => "mouth",
+        "tooth" | "smile" => "teeth",
+        other => other,
+    };
+    CANONICAL_REGION_KEYS.iter().copied().find(|&k| k == key)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Recipe {
@@ -458,6 +534,12 @@ impl Recipe {
 
     /// Clamps every numerical parameter into safe bounds and repairs malformed fields.
     pub fn validate_and_clamp(&mut self) {
+        let _ = self.validate_and_report();
+    }
+
+    /// Clamps values, canonicalizes region keys, drops no-op/unknown regions, and returns warnings.
+    pub fn validate_and_report(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
         self.schema_version = CURRENT_SCHEMA_VERSION;
         let trimmed_name = self.name.trim();
         if trimmed_name.is_empty() {
@@ -517,7 +599,10 @@ impl Recipe {
             finite_clamp(self.separation.bg_temp_shift_k, -2000.0, 2000.0, 0.0);
         self.separation.bg_sat_shift = finite_clamp(self.separation.bg_sat_shift, -0.6, 0.4, 0.0);
 
-        self.optics.strength = finite_clamp(self.optics.strength, 0.0, 1.0, 0.55);
+        self.optics.strength = finite_clamp(self.optics.strength, 0.0, 1.0, 0.0);
+        if self.optics.mode == OpticsMode::None {
+            self.optics.strength = 0.0;
+        }
         self.optics.blades = self.optics.blades.clamp(3, 8);
         self.optics.blade_curvature = finite_clamp(self.optics.blade_curvature, 0.0, 100.0, 90.0);
         self.optics.specular_threshold =
@@ -533,13 +618,44 @@ impl Recipe {
 
         let mut normalized_regions = BTreeMap::new();
         for (k, mut rule) in std::mem::take(&mut self.regions) {
-            let key = k.trim().to_ascii_lowercase().replace('-', "_");
-            if !key.is_empty() {
-                rule.clamp();
-                normalized_regions.insert(key, rule);
+            let Some(canon) = canonicalize_region_key(&k) else {
+                warnings.push(format!("dropped unknown region key `{k}`"));
+                continue;
+            };
+            rule.clamp();
+            if let Some(ref inter) = rule.intersect {
+                match canonicalize_region_key(inter) {
+                    Some(c) => rule.intersect = Some(c.to_string()),
+                    None => {
+                        warnings.push(format!(
+                            "dropped unknown intersect key `{inter}` on region `{canon}`"
+                        ));
+                        rule.intersect = None;
+                    }
+                }
             }
+            if let Some(ref excl) = rule.exclude {
+                match canonicalize_region_key(excl) {
+                    Some(c) => rule.exclude = Some(c.to_string()),
+                    None => {
+                        warnings.push(format!(
+                            "dropped unknown exclude key `{excl}` on region `{canon}`"
+                        ));
+                        rule.exclude = None;
+                    }
+                }
+            }
+            if rule.is_noop() {
+                warnings.push(format!("pruned no-op region `{canon}`"));
+                continue;
+            }
+            if k != canon {
+                warnings.push(format!("normalized region key `{k}` -> `{canon}`"));
+            }
+            normalized_regions.insert(canon.to_string(), rule);
         }
         self.regions = normalized_regions;
+        warnings
     }
 
     /// Deep-merges a JSON patch (RFC 7396 merge-patch semantics) into this recipe and validates.
@@ -639,6 +755,34 @@ impl Recipe {
     }
 
     pub fn json_schema() -> Value {
+        let region_ref_schema = json!({
+            "anyOf": [{ "type": "string", "enum": CANONICAL_REGION_KEYS }, { "type": "null" }]
+        });
+        let regions_schema = json!({
+            "type": "object",
+            "propertyNames": { "enum": CANONICAL_REGION_KEYS },
+            "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "exposure_ev": { "type": "number", "minimum": -2.0, "maximum": 2.0 },
+                    "temp_shift_k": { "type": "number", "minimum": -2000.0, "maximum": 2000.0 },
+                    "tint_shift": { "type": "number", "minimum": -60.0, "maximum": 60.0 },
+                    "sat_shift": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "vibrance": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "hue_shift": { "type": "number", "minimum": -60.0, "maximum": 60.0 },
+                    "contrast": { "type": "number", "minimum": -0.6, "maximum": 0.8 },
+                    "dehaze": { "type": "number", "minimum": 0.0, "maximum": 0.8 },
+                    "clarity": { "type": "number", "minimum": -0.6, "maximum": 0.8 },
+                    "sharpen": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "whiten": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "feather": { "type": "number", "minimum": 0.0, "maximum": 24.0 },
+                    "intersect": region_ref_schema,
+                    "exclude": region_ref_schema
+                }
+            }
+        });
         json!({
             "type": "object",
             "required": ["name", "scene", "wb", "tone", "color", "separation", "optics", "detail"],
@@ -748,30 +892,7 @@ impl Recipe {
                         "sharpen": { "type": "number", "minimum": 0.0, "maximum": 80.0 }
                     }
                 },
-                "regions": {
-                    "type": "object",
-                    "additionalProperties": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "properties": {
-                            "exposure_ev": { "type": "number", "minimum": -2.0, "maximum": 2.0 },
-                            "temp_shift_k": { "type": "number", "minimum": -2000.0, "maximum": 2000.0 },
-                            "tint_shift": { "type": "number", "minimum": -60.0, "maximum": 60.0 },
-                            "sat_shift": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
-                            "vibrance": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
-                            "hue_shift": { "type": "number", "minimum": -60.0, "maximum": 60.0 },
-                            "contrast": { "type": "number", "minimum": -0.6, "maximum": 0.8 },
-                            "dehaze": { "type": "number", "minimum": 0.0, "maximum": 0.8 },
-                            "clarity": { "type": "number", "minimum": -0.6, "maximum": 0.8 },
-                            "sharpen": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                            "whiten": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                            "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                            "feather": { "type": "number", "minimum": 0.0, "maximum": 24.0 },
-                            "intersect": { "type": ["string", "null"] },
-                            "exclude": { "type": ["string", "null"] }
-                        }
-                    }
-                }
+                "regions": regions_schema
             }
         })
     }
@@ -853,7 +974,7 @@ mod tests {
         let patch = json!({
             "name": "Cooler Night",
             "wb": { "bias_k": -300.0 },
-            "optics": { "strength": 0.9 }
+            "optics": { "mode": "depth_bokeh", "strength": 0.9 }
         });
         let patched = base.apply_json_patch(&patch).unwrap();
         assert_eq!(patched.name, "Cooler Night");
@@ -873,5 +994,29 @@ mod tests {
         r.save(&toml_path).unwrap();
         assert_eq!(Recipe::load(&json_path).unwrap(), r);
         assert_eq!(Recipe::load(&toml_path).unwrap(), r);
+    }
+
+    #[test]
+    fn canonicalizes_aliases_prunes_noop_and_drops_unknown_regions() {
+        let mut r = Recipe::default();
+        r.regions.insert(
+            "greenery".to_string(),
+            RegionRule {
+                sat_shift: 0.25,
+                ..Default::default()
+            },
+        );
+        r.regions.insert("bogus_part".to_string(), RegionRule::default());
+        r.regions.insert("eyes".to_string(), RegionRule::default());
+        r.optics.mode = OpticsMode::None;
+        r.optics.strength = 0.7;
+
+        let warnings = r.validate_and_report();
+        assert!(r.regions.contains_key("foliage"));
+        assert!(!r.regions.contains_key("greenery"));
+        assert!(!r.regions.contains_key("bogus_part"));
+        assert!(!r.regions.contains_key("eyes"));
+        assert_eq!(r.optics.strength, 0.0);
+        assert!(warnings.len() >= 3);
     }
 }

@@ -7,65 +7,34 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-const DESIGN_SYSTEM_PROMPT: &str = "\
-You are a colorist designing intent-based photography recipes for `dynfilm`.
-Return ONLY a JSON object conforming strictly to the provided schema. No prose, no markdown fences.
+/// Single source of truth shared between `dynfilm design`, `dynfilm design --refine`,
+/// and external AI assistants.
+const RECIPE_GUIDE: &str = include_str!("../dynfilm-recipe.md");
 
-Units and tasteful ranges (IMPORTANT):
-- wb.max_shift_k is in KELVIN (typical 800 to 1800, NOT 1.2!).
-- wb.bias_k is in KELVIN (typical -300 to +350, negative = cooler/blue, positive = warmer/amber).
-- wb.strength is 0.0..1.0 (typical 0.35 to 0.75).
-- tone.black_p05_target is 0.0..0.25 (typical 0.04 to 0.08; keep >= 0.04 to avoid crushed black patches!).
-- tone.mid_p50_target is null or 0.15..0.80 (prefer null so each photo adapts automatically, or 0.42 to 0.55).
-- tone.highlight_p995_ceiling is 0.65..1.0 (typical 0.88 to 0.94).
-- tone.preserve_shadow_detail and dehaze_strength are 0.0..1.0 (typical 0.35 to 0.70 preserve_shadow_detail, 0.15 to 0.40 dehaze).
-- color.clean_yellow_whites is 0.0..1.0 (typical 0.15 to 0.50).
-- color.vibrance_boost is -50..80 (typical 15 to 45).
-- color.shadow_split.hue / highlight_split.hue are degrees 0..360 (cool slate ~215, warm amber ~38).
-- color.shadow_split.strength / highlight_split.strength are 0.0..1.0 (SUBTLE: typical 0.10 to 0.30).
-- color.vignette is -60..20 (negative darkens edges, typical -12 to 0).
-- separation.bg_exposure_ev is EV (0.0 unless the user explicitly asks for a darker/moodier background!).
-- separation.bg_temp_shift_k is KELVIN (0.0 unless explicitly asked).
-- separation.bg_sat_shift is -0.6..0.4 (MUST be >= 0.0 when user wants a vivid/saturated background, sky, or greenery; negative DESATURATES the background!).
-- optics.mode: default to \"none\" (strength: 0.0) unless the user explicitly asks for bokeh, background blur, shallow depth of field, or portrait blur!
-- optics.strength is 0.0..1.0 (soft bokeh ~0.45-0.60, strong ~0.70-0.85).
-- optics.blades is 3..8 (natural round bokeh = 8).
-- optics.blade_curvature is 0..100 (round = 85..95).
-- optics.specular_threshold is 0.0..1.0 (typical 0.75 to 0.85).
-- optics.specular_boost is 0.0..1.0 (typical 0.15 to 0.30).
-- optics.hotspot_attenuation is 0.0..0.8 (typical 0.15 to 0.30).
-- detail.grain_amount is 0..60 (subtle film = 4 to 12; 0 for clean digital).
-- detail.clarity / texture are -40..60 (typical 0 to 15).
-- detail.sharpen is 0..80 (typical 8 to 20).
+fn design_system_prompt() -> String {
+    format!(
+        "You are a colorist designing intent-based photography recipes for `dynfilm`.\n\
+Return ONLY a single JSON object conforming strictly to the provided schema. No prose, no markdown fences.\n\n\
+{RECIPE_GUIDE}"
+    )
+}
 
-Critical rules for `regions` (follow literally!):
-- Use canonical keys ONLY: subject, background, near_bg, far_bg, sky, night_sky, clouds, water,
-  foliage (use `foliage` for greenery/trees/grass/plants), mountain, sand, ground, buildings,
-  vehicles, animals, food, lights, shadows, midtones, highlights, hotspots, whites,
-  clothing, hat, hair, neck, face, skin, eyebrows, eyes, lips, mouth, teeth.
-- Parameter MEANINGS (do NOT confuse them!):
-  * `exposure_ev` (-2..2): brightness ONLY. NEVER set negative `exposure_ev` on `skin` just because the user asked for less saturation! Keep `skin.exposure_ev = 0.0` unless explicitly asked to darken skin.
-  * `temp_shift_k` (-2000..2000): negative = COOLER/BLUE, positive = WARMER/YELLOW. (For bluer eyes or cooler sky use negative `temp_shift_k`, NEVER `tint_shift`!)
-  * `tint_shift` (-60..60): negative = GREEN, positive = MAGENTA/PINK. Leave `0.0` unless fixing a green/magenta cast!
-  * `sat_shift` (-1..1): positive = MORE saturated, negative = LESS saturated. Keep `skin.sat_shift` mild (`-0.08` to `0.0`) so skin never turns gray/dull!
-  * `vibrance` (-1..1): selective saturation boost favoring muted tones (great for sky/foliage/clothing).
-  * `whiten` (0..1): removes yellow cast and brightens (ideal for `teeth`: `0.35..0.60`).
-  * Omit fields you don't need changed, or leave them at `0.0` (`strength: 1.0`).
-- Match the user's intent directly! Do NOT copy negative `bg_sat_shift` or negative `bg_exposure_ev` when the user wants vibrant/saturated backgrounds, sky, or greenery.
-
-Example (vivid colors, natural skin, bright teeth, crisp blue eyes):
-{\"schema_version\":1,\"name\":\"Vivid Natural\",\"scene\":{\"tags\":[\"portrait\",\"outdoor\",\"vivid\"],\"description\":\"Vivid clothing, sky, and greenery with natural skin tones\"},\"wb\":{\"strategy\":\"auto_neutralize\",\"strength\":0.55,\"max_shift_k\":1200,\"bias_k\":0,\"bias_tint\":0},\"tone\":{\"black_p05_target\":0.05,\"mid_p50_target\":null,\"highlight_p995_ceiling\":0.92,\"contrast_feel\":\"balanced\",\"preserve_shadow_detail\":0.65,\"dehaze_strength\":0.25},\"color\":{\"protect_skin\":true,\"clean_yellow_whites\":0.35,\"vibrance_boost\":30,\"saturation_bias\":6,\"shadow_split\":{\"hue\":215,\"strength\":0.08,\"lum\":0},\"highlight_split\":{\"hue\":38,\"strength\":0.06,\"lum\":0},\"vignette\":-4},\"separation\":{\"bg_exposure_ev\":0.0,\"bg_temp_shift_k\":0,\"bg_sat_shift\":0.15},\"optics\":{\"mode\":\"none\",\"strength\":0.0,\"blades\":8,\"blade_curvature\":90,\"specular_threshold\":0.8,\"specular_boost\":0.2,\"hotspot_attenuation\":0.25,\"anti_halo\":true},\"detail\":{\"grain_amount\":0,\"clarity\":8,\"texture\":4,\"sharpen\":14},\"regions\":{\"clothing\":{\"sat_shift\":0.28,\"vibrance\":0.25},\"sky\":{\"temp_shift_k\":-260,\"sat_shift\":0.28,\"vibrance\":0.25,\"dehaze\":0.18},\"foliage\":{\"sat_shift\":0.32,\"vibrance\":0.25},\"skin\":{\"exposure_ev\":0.0,\"sat_shift\":-0.06,\"exclude\":\"teeth\"},\"teeth\":{\"whiten\":0.5,\"exposure_ev\":0.08},\"eyes\":{\"temp_shift_k\":-1200,\"sat_shift\":0.35,\"exposure_ev\":0.1,\"sharpen\":0.3}}}";
-
-const REFINE_SYSTEM_PROMPT: &str = "\
-You are a colorist editing an existing `dynfilm` recipe.
-Return ONLY a minimal RFC 7396 JSON merge-patch object containing only the fields to change.
-Do not return prose, markdown fences, or unchanged fields.";
+fn refine_system_prompt() -> String {
+    format!(
+        "You are a colorist editing an existing `dynfilm` recipe.\n\
+Return ONLY a minimal RFC 7396 JSON merge-patch object containing ONLY the fields that change.\n\
+Do not return prose, markdown fences, or unchanged fields.\n\
+Follow every unit, solver, parameter-meaning, and canonical region-key rule below:\n\n\
+{RECIPE_GUIDE}"
+    )
+}
 
 /// Calls an OpenAI-compatible HTTP server at `cfg.llm_url` to design a recipe from text.
-pub fn design_with_llm(cfg: &AppConfig, prompt: &str) -> Result<Recipe> {
+pub fn design_with_llm(cfg: &AppConfig, prompt: &str) -> Result<(Recipe, Vec<String>)> {
+    let sys = design_system_prompt();
     let payload = build_chat_payload(
         cfg.llm_model.as_deref(),
-        DESIGN_SYSTEM_PROMPT,
+        &sys,
         prompt,
         Some(Recipe::json_schema()),
     );
@@ -74,27 +43,98 @@ pub fn design_with_llm(cfg: &AppConfig, prompt: &str) -> Result<Recipe> {
         .with_context(|| "LLM response did not contain a valid JSON recipe object")?;
     let mut recipe: Recipe = serde_json::from_value(json_val)
         .with_context(|| "LLM response JSON failed recipe deserialization")?;
-    recipe.validate_and_clamp();
-    Ok(recipe)
+    let mut warnings = recipe.validate_and_report();
+    warnings.extend(audit_recipe_for_prompt(&recipe, prompt));
+    Ok((recipe, warnings))
 }
 
 /// Calls an OpenAI-compatible HTTP server to produce a JSON patch refining `base`.
-pub fn refine_with_llm(cfg: &AppConfig, base: &Recipe, change: &str) -> Result<Recipe> {
+pub fn refine_with_llm(
+    cfg: &AppConfig,
+    base: &Recipe,
+    change: &str,
+) -> Result<(Recipe, Vec<String>)> {
     let user_msg = format!(
         "Current recipe:\n{}\n\nRequested change:\n{}\n\nReturn only the JSON merge patch.",
         serde_json::to_string_pretty(base)?,
         change
     );
-    let payload = build_chat_payload(
-        cfg.llm_model.as_deref(),
-        REFINE_SYSTEM_PROMPT,
-        &user_msg,
-        None,
-    );
+    let sys = refine_system_prompt();
+    let payload = build_chat_payload(cfg.llm_model.as_deref(), &sys, &user_msg, None);
     let content = post_chat_completions(cfg, &payload)?;
     let patch = extract_json_object(&content)
         .with_context(|| "LLM response did not contain a valid JSON patch object")?;
-    base.apply_json_patch(&patch)
+    let mut updated = base.apply_json_patch(&patch)?;
+    let mut warnings = updated.validate_and_report();
+    warnings.extend(audit_recipe_for_prompt(&updated, change));
+    Ok((updated, warnings))
+}
+
+/// Checks generated or refined recipes for common semantic contradictions against the prompt.
+pub fn audit_recipe_for_prompt(recipe: &Recipe, prompt: &str) -> Vec<String> {
+    let p = prompt.to_lowercase();
+    let mut warnings = Vec::new();
+
+    if recipe.tone.black_p05_target < 0.03 {
+        warnings.push(format!(
+            "tone.black_p05_target={:.3} is very low and may crush dark areas into black patches",
+            recipe.tone.black_p05_target
+        ));
+    }
+
+    let wants_vivid_bg = p.contains("background")
+        || p.contains("sky")
+        || p.contains("greenery")
+        || p.contains("greenary")
+        || p.contains("foliage")
+        || p.contains("nature");
+    let wants_saturated =
+        p.contains("saturat") || p.contains("vivid") || p.contains("vibrant") || p.contains("pop");
+    let wants_dull_bg = p.contains("muted background")
+        || p.contains("desaturat")
+        || p.contains("dark background")
+        || p.contains("darker background");
+    if wants_vivid_bg && wants_saturated && !wants_dull_bg && recipe.separation.bg_sat_shift < -0.05 {
+        warnings.push(format!(
+            "separation.bg_sat_shift={:.2} desaturates the background despite a vivid/saturated prompt",
+            recipe.separation.bg_sat_shift
+        ));
+    }
+
+    if let Some(skin) = recipe.regions.get("skin")
+        && skin.exposure_ev < -0.10
+        && !p.contains("darker skin")
+        && !p.contains("darken skin")
+    {
+        warnings.push(format!(
+            "regions.skin.exposure_ev={:.2} darkens skin; keep 0.0 if you only wanted milder saturation",
+            skin.exposure_ev
+        ));
+    }
+
+    if let Some(eyes) = recipe.regions.get("eyes")
+        && (p.contains("blue eye") || p.contains("cool eye"))
+        && eyes.tint_shift.abs() > 5.0
+    {
+        warnings.push(format!(
+            "regions.eyes.tint_shift={:.1} shifts green/magenta instead of blue; use negative temp_shift_k",
+            eyes.tint_shift
+        ));
+    }
+
+    let wants_blur = p.contains("bokeh")
+        || p.contains("blur")
+        || p.contains("depth of field")
+        || p.contains("dof")
+        || p.contains("shallow");
+    if recipe.optics.mode != OpticsMode::None && !wants_blur {
+        warnings.push(format!(
+            "optics.mode={:?} enables bokeh even though the prompt did not request blur",
+            recipe.optics.mode
+        ));
+    }
+
+    warnings
 }
 
 fn build_chat_payload(
@@ -516,5 +556,32 @@ mod tests {
         assert!(err.contains("Could not connect to local LLM server"));
         assert!(!err.to_lowercase().contains("llama"));
         assert!(!err.to_lowercase().contains("qwen"));
+    }
+
+    #[test]
+    fn audit_flags_semantic_contradictions() {
+        let mut r = Recipe::default();
+        r.tone.black_p05_target = 0.01;
+        r.separation.bg_sat_shift = -0.2;
+        r.optics.mode = OpticsMode::DepthBokeh;
+        r.regions.insert(
+            "skin".to_string(),
+            crate::recipe::RegionRule {
+                exposure_ev: -0.4,
+                ..Default::default()
+            },
+        );
+        r.regions.insert(
+            "eyes".to_string(),
+            crate::recipe::RegionRule {
+                tint_shift: 20.0,
+                ..Default::default()
+            },
+        );
+        let warnings = audit_recipe_for_prompt(
+            &r,
+            "high saturated background and sky, natural skin tone, blue eyes",
+        );
+        assert!(warnings.len() >= 5, "got warnings: {warnings:?}");
     }
 }
