@@ -243,9 +243,9 @@ pub fn build_anti_halo_plate(
     let (w, h) = (src_rgb.width() as usize, src_rgb.height() as usize);
     let n = w * h;
 
-    // Dilate the subject mask slightly so feathery hair strands and dark edge pixels
-    // cannot contaminate the pull-fill background plate.
-    let dilate_r = ((w.min(h) as f32 * 0.004).round() as usize).clamp(2, 6);
+    // Dilate the subject mask gently so feathery edge pixels cannot contaminate
+    // the pull-fill background plate without wiping out adjacent background detail.
+    let dilate_r = ((w.min(h) as f32 * 0.002).round() as usize).clamp(1, 3);
     let dilated_matte = dilate_max(&matte.data, w, h, dilate_r);
 
     let mut color = vec![[0.0f32; 3]; n];
@@ -258,11 +258,11 @@ pub fn build_anti_halo_plate(
         let mut b = px[i * 3 + 2] as f32 / 255.0;
         let m = dilated_matte[i].clamp(0.0, 1.0);
 
-        // Background confidence weight: discard subject and near-edge halo pixels.
-        let bg_w = if m < 0.04 {
+        // Background confidence weight: discard subject and partial-hair halo pixels.
+        let bg_w = if m < 0.03 {
             1.0
-        } else if m < 0.16 {
-            (0.16 - m) / 0.12
+        } else if m < 0.12 {
+            (0.12 - m) / 0.09
         } else {
             0.0
         };
@@ -533,6 +533,7 @@ fn box_cov(
 }
 
 fn solve_3x3(m: [[f64; 3]; 3], rhs: [f64; 3]) -> [f64; 3] {
+    // Symmetric 3x3 cofactor inverse (note c10=c01, c20=c02, c21=c12).
     let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
     let c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2];
     let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
@@ -542,14 +543,11 @@ fn solve_3x3(m: [[f64; 3]; 3], rhs: [f64; 3]) -> [f64; 3] {
     }
     let inv_det = 1.0 / det;
     let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
-    let c12 = m[0][2] * m[2][1] - m[0][1] * m[2][2];
+    let c12 = m[0][1] * m[2][0] - m[0][0] * m[2][1];
     let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-    let c10 = c01;
-    let c20 = c02;
-    let c21 = c12;
     [
-        (c00 * rhs[0] + c10 * rhs[1] + c20 * rhs[2]) * inv_det,
-        (c01 * rhs[0] + c11 * rhs[1] + c21 * rhs[2]) * inv_det,
+        (c00 * rhs[0] + c01 * rhs[1] + c02 * rhs[2]) * inv_det,
+        (c01 * rhs[0] + c11 * rhs[1] + c12 * rhs[2]) * inv_det,
         (c02 * rhs[0] + c12 * rhs[1] + c22 * rhs[2]) * inv_det,
     ]
 }
@@ -606,6 +604,21 @@ mod tests {
             "subject region should be filled with blue background, got {:?}",
             center
         );
+    }
+
+    #[test]
+    fn solve_3x3_handles_asymmetric_color_covariance() {
+        let m = [[4.0, 1.0, 2.0], [1.0, 5.0, 3.0], [2.0, 3.0, 6.0]];
+        let expected = [0.7, -1.2, 0.9];
+        let rhs = [
+            m[0][0] * expected[0] + m[0][1] * expected[1] + m[0][2] * expected[2],
+            m[1][0] * expected[0] + m[1][1] * expected[1] + m[1][2] * expected[2],
+            m[2][0] * expected[0] + m[2][1] * expected[1] + m[2][2] * expected[2],
+        ];
+        let got = solve_3x3(m, rhs);
+        for i in 0..3 {
+            assert!((got[i] - expected[i]).abs() < 1e-9, "idx {i}: got {}, want {}", got[i], expected[i]);
+        }
     }
 
     #[test]

@@ -159,9 +159,7 @@ pub fn composite_subject_over_bg(
 
     let mut out = vec![[0.0f32; 3]; n];
     for i in 0..n {
-        let m = matte.data[i].clamp(0.0, 1.0);
-        // Smoothstep soft anti-aliasing on matte edge
-        let alpha = m * m * (3.0 - 2.0 * m);
+        let alpha = matte.data[i].clamp(0.0, 1.0);
         // Depth convention: 0.0 = near, 1.0 = far
         let d = depth.map(|dm| dm.data[i].clamp(0.0, 1.0)).unwrap_or(1.0);
 

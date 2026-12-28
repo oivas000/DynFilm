@@ -461,14 +461,21 @@ fn process_single(
         None
     };
 
-    // Refine matte via integral-image color Guided Filter + morphology on downscaled guide, then upscale.
+    // Refine matte lightly via integral-image color Guided Filter (preserving fine hair strands)
+    // + morphology on the downscaled guide, then upscale to full source resolution.
     let refined_matte = matte_map.map(|raw| {
         let guide = downscale_rgb(&rgb, 1024);
         let small_m = raw.resize_bilinear(guide.width(), guide.height());
         let cleaned = cleanup_matte_morphology(&small_m, 0.002, 0.004);
-        let radius = ((guide.width().min(guide.height()) as f32 * 0.01).round() as usize).clamp(4, 16);
-        let gf = guided_filter_color(&guide, &cleaned, radius, 1e-3);
-        gf.resize_bilinear(stats.width, stats.height)
+        let radius = 3usize;
+        let gf = guided_filter_color(&guide, &cleaned, radius, 5e-4);
+        let mut blended = Vec::with_capacity(gf.data.len());
+        for (&r, &g) in cleaned.data.iter().zip(gf.data.iter()) {
+            // Keep interior/exterior clean and only gently refine soft boundaries.
+            let edge_w = (4.0 * r * (1.0 - r)).clamp(0.0, 1.0);
+            blended.push((r * (1.0 - 0.55 * edge_w) + g * (0.55 * edge_w)).clamp(0.0, 1.0));
+        }
+        GrayMap::new(gf.width, gf.height, blended).resize_bilinear(stats.width, stats.height)
     });
 
     let matte_stats = refined_matte.as_ref().map(|m| MatteStats {
