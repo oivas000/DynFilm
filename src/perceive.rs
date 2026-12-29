@@ -61,6 +61,13 @@ pub trait FaceLandmarkModel: Send + Sync {
     ) -> Result<FaceLandmarkSet>;
 }
 
+/// Stage-2 tight per-eye refiner overwriting the 16 eye-aperture points and 5 iris points
+/// inside a [`FaceLandmarkSet`] with high-resolution single-eye predictions.
+pub trait IrisRefineModel: Send + Sync {
+    fn id(&self) -> &str;
+    fn refine_eyes(&mut self, img: &RgbImage, landmarks: &mut FaceLandmarkSet) -> Result<()>;
+}
+
 /// Multi-class semantic/part segmentation model returning softmax probabilities grouped by key.
 pub trait ParseModel: Send + Sync {
     fn id(&self) -> &str;
@@ -137,6 +144,17 @@ pub fn load_face_landmark_model(
     };
     let path = cfg.model_path(spec);
     build_onnx_face_landmark(spec, &path, budget).map(Some)
+}
+
+pub fn load_iris_refine_model(
+    cfg: &AppConfig,
+    budget: &ResourceBudget,
+) -> Result<Option<Box<dyn IrisRefineModel>>> {
+    let Some(spec) = cfg.find_installed_model(ModelSlot::IrisRefine) else {
+        return Ok(None);
+    };
+    let path = cfg.model_path(spec);
+    build_onnx_iris_refine(spec, &path, budget).map(Some)
 }
 
 pub fn load_body_parse_model(
@@ -843,6 +861,152 @@ mod onnx_impl {
         }
     }
 
+    pub struct OnnxIrisRefineRunner {
+        id: String,
+        input_size: u32,
+        session: Session,
+    }
+
+    impl OnnxIrisRefineRunner {
+        pub fn open(spec: &ModelSpec, path: &Path, budget: &ResourceBudget) -> Result<Self> {
+            let session = build_session(path, budget)?;
+            Ok(Self {
+                id: spec.id.to_string(),
+                input_size: spec.input_size,
+                session,
+            })
+        }
+    }
+
+    impl IrisRefineModel for OnnxIrisRefineRunner {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn refine_eyes(&mut self, img: &RgbImage, landmarks: &mut FaceLandmarkSet) -> Result<()> {
+            if landmarks.points.len() < 478 {
+                return Ok(());
+            }
+            const EYE_RIGHT: &[usize] = &[
+                33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246,
+            ];
+            const EYE_LEFT: &[usize] = &[
+                362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398,
+            ];
+            const IRIS_RIGHT: [usize; 5] = [468, 469, 470, 471, 472];
+            const IRIS_LEFT: [usize; 5] = [473, 474, 475, 476, 477];
+            // Closed CCW contour order verified on iris_landmark_64 outputs:
+            // pts 0..=8 = lower lid left->right; pts 9..=15 = upper lid left->right.
+            const EYE_LOOP: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 14, 13, 12, 11, 10, 9];
+
+            let (w, h) = (img.width() as f32, img.height() as f32);
+            let s = self.input_size as usize;
+            let sf = s as f32;
+            let plane = s * s;
+            let max_x = (img.width().saturating_sub(1)) as f32;
+            let max_y = (img.height().saturating_sub(1)) as f32;
+
+            for (contour, iris_ids, (c_left, c_right), flip_x) in [
+                (EYE_RIGHT, IRIS_RIGHT, (33usize, 133usize), false),
+                (EYE_LEFT, IRIS_LEFT, (362usize, 263usize), true),
+            ] {
+                let p_l = landmarks.points[c_left];
+                let p_r = landmarks.points[c_right];
+                let dx = (p_r[0] - p_l[0]) * w;
+                let dy = (p_r[1] - p_l[1]) * h;
+                let corner_dist = (dx * dx + dy * dy).sqrt();
+                if corner_dist < 6.0 {
+                    continue;
+                }
+                let roll = dy.atan2(dx);
+                let cos_r = roll.cos();
+                let sin_r = roll.sin();
+                let mut cx = 0.0f32;
+                let mut cy = 0.0f32;
+                for &idx in contour {
+                    cx += landmarks.points[idx][0] * w;
+                    cy += landmarks.points[idx][1] * h;
+                }
+                cx /= contour.len() as f32;
+                cy /= contour.len() as f32;
+                let side = (corner_dist * 2.0).max(16.0);
+
+                // Sample roll-aligned NCHW RGB [0.0, 1.0] single-eye crop.
+                let mut input_data = vec![0.0f32; 3 * plane];
+                for py in 0..s {
+                    let ly = ((py as f32 + 0.5) / sf - 0.5) * side;
+                    for px in 0..s {
+                        let u = (px as f32 + 0.5) / sf;
+                        let uf = if flip_x { 1.0 - u } else { u };
+                        let lx = (uf - 0.5) * side;
+                        let sx = (cx + lx * cos_r - ly * sin_r).clamp(0.0, max_x);
+                        let sy = (cy + lx * sin_r + ly * cos_r).clamp(0.0, max_y);
+                        let x0 = sx.floor() as u32;
+                        let y0 = sy.floor() as u32;
+                        let x1 = (x0 + 1).min(img.width().saturating_sub(1));
+                        let y1 = (y0 + 1).min(img.height().saturating_sub(1));
+                        let fx = sx - x0 as f32;
+                        let fy = sy - y0 as f32;
+                        let p00 = img.get_pixel(x0, y0);
+                        let p10 = img.get_pixel(x1, y0);
+                        let p01 = img.get_pixel(x0, y1);
+                        let p11 = img.get_pixel(x1, y1);
+                        let off = py * s + px;
+                        for c in 0..3 {
+                            let v0 = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+                            let v1 = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+                            input_data[c * plane + off] = (v0 * (1.0 - fy) + v1 * fy) / 255.0;
+                        }
+                    }
+                }
+
+                let tensor = Tensor::from_array(([1usize, 3, s, s], input_data))
+                    .map_err(|e| anyhow::anyhow!("failed to create iris refiner input: {e}"))?;
+                let outputs = self
+                    .session
+                    .run(ort::inputs![tensor])
+                    .map_err(|e| anyhow::anyhow!("iris refiner inference failed: {e}"))?;
+                let Some(eye_v) = outputs.get("output_eyes_contours_and_brows") else {
+                    continue;
+                };
+                let Some(iris_v) = outputs.get("output_iris") else {
+                    continue;
+                };
+                let (_, eye_raw) = eye_v
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("iris refiner eye contour extract failed: {e}"))?;
+                let (_, iris_raw) = iris_v
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("iris refiner iris extract failed: {e}"))?;
+                if eye_raw.len() < 16 * 3 || iris_raw.len() < 5 * 3 {
+                    continue;
+                }
+
+                let map_back = |mx: f32, my: f32| -> [f32; 3] {
+                    let u = mx / sf;
+                    let uf = if flip_x { 1.0 - u } else { u };
+                    let lx = (uf - 0.5) * side;
+                    let ly = (my / sf - 0.5) * side;
+                    let ox = cx + lx * cos_r - ly * sin_r;
+                    let oy = cy + lx * sin_r + ly * cos_r;
+                    [(ox / w).clamp(0.0, 1.0), (oy / h).clamp(0.0, 1.0), 0.0]
+                };
+
+                for (slot_i, &src_i) in EYE_LOOP.iter().enumerate() {
+                    let mx = eye_raw[src_i * 3];
+                    let my = eye_raw[src_i * 3 + 1];
+                    landmarks.points[contour[slot_i]] = map_back(mx, my);
+                }
+                for k in 0..5 {
+                    let mx = iris_raw[k * 3];
+                    let my = iris_raw[k * 3 + 1];
+                    landmarks.points[iris_ids[k]] = map_back(mx, my);
+                }
+            }
+            Ok(())
+        }
+    }
+
     fn imagenet_nchw(img: &RgbImage) -> Vec<f32> {
         let (w, h) = (img.width() as usize, img.height() as usize);
         let plane = w * h;
@@ -916,6 +1080,17 @@ fn build_onnx_face_landmark(
 }
 
 #[cfg(feature = "onnx")]
+fn build_onnx_iris_refine(
+    spec: &ModelSpec,
+    path: &Path,
+    budget: &ResourceBudget,
+) -> Result<Box<dyn IrisRefineModel>> {
+    Ok(Box::new(onnx_impl::OnnxIrisRefineRunner::open(
+        spec, path, budget,
+    )?))
+}
+
+#[cfg(feature = "onnx")]
 fn build_onnx_parse(
     spec: &ModelSpec,
     path: &Path,
@@ -980,6 +1155,18 @@ fn build_onnx_face_landmark(
     _path: &Path,
     _budget: &ResourceBudget,
 ) -> Result<Box<dyn FaceLandmarkModel>> {
+    bail!(
+        "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
+        spec.id
+    )
+}
+
+#[cfg(not(feature = "onnx"))]
+fn build_onnx_iris_refine(
+    spec: &ModelSpec,
+    _path: &Path,
+    _budget: &ResourceBudget,
+) -> Result<Box<dyn IrisRefineModel>> {
     bail!(
         "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
         spec.id

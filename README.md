@@ -75,7 +75,8 @@ Only needed when using semantic regions, `--auto-scene`, or optical depth bokeh:
 | `segformer-b2-clothes` | `body-parse` | ~105 MB | 512 px | MIT | Full-body clothes & skin parsing (`clothing`, arms, legs, face box, hair, hat) |
 | `face-parsing-b5` | `face-parse` | ~325 MB | 512 px | MIT / NC | 19-class tight-crop portrait parsing (`face`, `skin`, `neck`, fallback parts) |
 | `yunet-2023mar` | `face-detect` | ~228 KB | 640 px | MIT | Fast multi-face detector with 5 alignment keypoints (tilted/small/multiple faces) |
-| `face-landmarker-478` | `face-landmark` | ~4.7 MB | 256 px | Apache 2.0 | 478-point roll-aligned face & iris landmarker (exact `eyes`/iris, `lips`, `mouth`, `eyebrows`) |
+| `face-landmarker-478` | `face-landmark` | ~4.7 MB | 256 px | Apache 2.0 | 478-point roll-aligned face landmarker (`lips`, `mouth`, `eyebrows`, eye boxes) |
+| `iris-landmark-64` | `iris-refine` | ~2.6 MB | 64 px | Apache 2.0 | Stage-2 tight per-eye iris & eyelid refiner (exact visible iris & smooth lid curve) |
 
 Optional registry alternatives are also supported (e.g., `birefnet-portrait`, `segformer-b3-ade-512`, `ben2`, `rmbg-2.0`, `depth-anything-3`, `depth-pro`, `siglip2-naflex`, `mobileclip2-int8`). Run `dynfilm models list` to inspect installed status and slots.
 

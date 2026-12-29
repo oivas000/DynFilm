@@ -8,7 +8,7 @@ use crate::analyze::{linear_to_srgb, rgb_luma};
 use crate::cache::DiskCache;
 use crate::composite::F32Image;
 use crate::matte::GrayMap;
-use crate::perceive::{FaceDetectModel, FaceLandmarkModel, FaceLandmarkSet};
+use crate::perceive::{FaceDetectModel, FaceLandmarkModel, FaceLandmarkSet, IrisRefineModel};
 use crate::regions::common::smoothstep;
 use anyhow::Result;
 use image::RgbImage;
@@ -108,16 +108,19 @@ pub fn load_cached_landmarks(
     Some(faces)
 }
 
-/// Detects all faces with `detector` and predicts 478-point landmarks with `landmarker`,
-/// saving the compact result in `DiskCache` (even when 0 faces are found, to skip re-runs).
+/// Detects all faces with `detector`, predicts 478-point landmarks with `landmarker`, and
+/// optionally refines both eyes with the high-res Stage-2 `iris_refiner`, saving the compact
+/// result in `DiskCache` (even when 0 faces are found, to skip re-runs).
 pub fn ensure_landmarks_cached(
     rgb: &RgbImage,
     src_hash: &str,
     cache: &DiskCache,
     detector: &mut dyn FaceDetectModel,
     landmarker: &mut dyn FaceLandmarkModel,
+    mut iris_refiner: Option<&mut (dyn IrisRefineModel + '_)>,
 ) -> Result<()> {
-    let model_id = format!("{}_{}", detector.id(), landmarker.id());
+    let refiner_id = iris_refiner.as_deref().map(|r| r.id());
+    let model_id = landmarks_model_key(detector.id(), landmarker.id(), refiner_id);
     let path = landmark_cache_path(cache, src_hash, &model_id);
     if path.is_file() {
         return Ok(());
@@ -125,10 +128,13 @@ pub fn ensure_landmarks_cached(
     let faces = detector.detect_faces(rgb)?;
     let mut sets = Vec::with_capacity(faces.len());
     for face in &faces {
-        if let Ok(lm) = landmarker.predict_landmarks(rgb, face)
+        if let Ok(mut lm) = landmarker.predict_landmarks(rgb, face)
             && lm.presence >= MIN_FACE_PRESENCE
             && lm.points.len() >= LANDMARK_COUNT
         {
+            if let Some(ref mut refiner) = iris_refiner {
+                let _ = refiner.refine_eyes(rgb, &mut lm);
+            }
             sets.push(lm);
         }
     }
@@ -137,8 +143,15 @@ pub fn ensure_landmarks_cached(
 }
 
 /// Combined cache key used by `ensure_landmarks_cached` and `load_cached_landmarks`.
-pub fn landmarks_model_key(detect_id: &str, landmark_id: &str) -> String {
-    format!("{detect_id}_{landmark_id}")
+pub fn landmarks_model_key(
+    detect_id: &str,
+    landmark_id: &str,
+    iris_refine_id: Option<&str>,
+) -> String {
+    match iris_refine_id {
+        Some(r) => format!("{detect_id}_{landmark_id}_{r}"),
+        None => format!("{detect_id}_{landmark_id}"),
+    }
 }
 
 fn polygon_pts(face: &FaceLandmarkSet, indices: &[usize], w: f32, h: f32) -> Vec<(f32, f32)> {

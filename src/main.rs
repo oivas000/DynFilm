@@ -17,8 +17,8 @@ use dynfilm::matte::{
 use dynfilm::perceive::{
     FaceLandmarkSet, fetch_model, load_body_parse_model, load_depth_model,
     load_face_detect_model, load_face_landmark_model, load_face_parse_model,
-    load_matting_model, load_scene_model, load_scene_parse_model, print_model_status,
-    verify_models,
+    load_iris_refine_model, load_matting_model, load_scene_model, load_scene_parse_model,
+    print_model_status, verify_models,
 };
 use dynfilm::qa::{collect_warnings, write_debug_contact_sheet};
 use dynfilm::recipe::{Recipe, recipe_name_from_path};
@@ -573,12 +573,13 @@ fn cmd_apply(
         }
     }
 
-    // Pass 4b: Tiny YuNet face detector + MediaPipe 478-point iris/lip/brow landmarker (~5 MB total).
-    // Drops both ONNX sessions immediately before Pass 5 rendering!
+    // Pass 4b: Tiny YuNet face detector + MediaPipe 478-point landmarker + Stage-2 per-eye iris
+    // refiner (~7.5 MB total). Drops all three ONNX sessions immediately before Pass 5 rendering!
     let face_detect_id = cfg.find_installed_model(ModelSlot::FaceDetect).map(|s| s.id);
     let face_landmark_id = cfg.find_installed_model(ModelSlot::FaceLandmark).map(|s| s.id);
+    let iris_refine_id = cfg.find_installed_model(ModelSlot::IrisRefine).map(|s| s.id);
     let landmarks_key = match (face_detect_id, face_landmark_id) {
-        (Some(d), Some(l)) => Some(landmarks_model_key(d, l)),
+        (Some(d), Some(l)) => Some(landmarks_model_key(d, l, iris_refine_id)),
         _ => None,
     };
     if !need_face_jobs.is_empty() && landmarks_key.is_some() {
@@ -587,6 +588,7 @@ fn cmd_apply(
             load_face_detect_model(cfg, &b)?,
             load_face_landmark_model(cfg, &b)?,
         ) {
+            let mut iris_refiner = load_iris_refine_model(cfg, &b)?;
             for idx in &need_face_jobs {
                 let j = &jobs[*idx];
                 let rgb = load_oriented_rgb(&j.src)?;
@@ -596,6 +598,7 @@ fn cmd_apply(
                     &cache,
                     detector.as_mut(),
                     landmarker.as_mut(),
+                    iris_refiner.as_deref_mut(),
                 )?;
             }
         }

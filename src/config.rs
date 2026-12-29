@@ -18,6 +18,7 @@ pub enum ModelSlot {
     FaceParse,
     FaceDetect,
     FaceLandmark,
+    IrisRefine,
 }
 
 impl ModelSlot {
@@ -31,6 +32,7 @@ impl ModelSlot {
             ModelSlot::FaceParse => "face-parse",
             ModelSlot::FaceDetect => "face-detect",
             ModelSlot::FaceLandmark => "face-landmark",
+            ModelSlot::IrisRefine => "iris-refine",
         }
     }
 }
@@ -245,6 +247,17 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
             "https://huggingface.co/naklitechie/face-landmarks-onnx/resolve/main/face_landmarks.onnx",
         ),
         sha256: Some("f38c3321ceffbc9e95103480ad38cc3f52e7e1bde2bcee7cd9355d0b9138ac0c"),
+        recommended: true,
+    },
+    ModelSpec {
+        id: "iris-landmark-64",
+        slot: ModelSlot::IrisRefine,
+        filename: "iris-landmark-64.onnx",
+        license: "Apache 2.0",
+        input_size: 64,
+        description: "MediaPipe Stage-2 tight per-eye iris & eyelid refiner (2.6 MB, Apache 2.0; extract from PINTO_model_zoo 049_iris_landmark)",
+        download_url: None,
+        sha256: Some("e3c8ae73a21415e396688d655d5f1d9e1cb5a01b7ed19962de76c06458bfddcb"),
         recommended: true,
     },
 ];
