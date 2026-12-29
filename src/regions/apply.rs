@@ -3,10 +3,12 @@
 use crate::analyze::{linear_to_srgb, rgb_luma, srgb_to_linear};
 use crate::composite::F32Image;
 use crate::matte::GrayMap;
+use crate::perceive::FaceLandmarkSet;
 use crate::recipe::RegionRule;
 use crate::regions::cloth::{blend_hair_dye, hair_p90_luma};
 use crate::regions::common::{blend_color_preserve_luma, blur_luma, box_blur_f32, hsv_to_rgb, rgb_to_hsv};
 use crate::regions::eyes::{detect_eye_iris_pixels, eye_p90_luma, sclera_blend_factor};
+use crate::regions::landmarks::rasterize_iris_pixels_fullres;
 use crate::regions::priority_index;
 use crate::regions::skin::apply_region_smooth;
 use crate::regions::teeth::apply_whiten;
@@ -18,6 +20,19 @@ pub fn apply_region_adjustments(
     img: &mut F32Image,
     rules: &BTreeMap<String, RegionRule>,
     masks: &BTreeMap<String, GrayMap>,
+) -> Vec<(String, f32)> {
+    apply_region_adjustments_with_guide(img, None, rules, masks, None)
+}
+
+/// Same as [`apply_region_adjustments`], but reads anatomy/luminance reference statistics from
+/// the ungraded `guide_img` (so masks are recipe-independent) and prefers exact 478-point iris
+/// polygons when `landmarks` are available.
+pub fn apply_region_adjustments_with_guide(
+    img: &mut F32Image,
+    guide_img: Option<&F32Image>,
+    rules: &BTreeMap<String, RegionRule>,
+    masks: &BTreeMap<String, GrayMap>,
+    landmarks: Option<&[FaceLandmarkSet]>,
 ) -> Vec<(String, f32)> {
     let mut active: Vec<(&String, &RegionRule)> = rules
         .iter()
@@ -95,22 +110,28 @@ pub fn apply_region_adjustments(
                 || rule.hue_shift.abs() > 0.05
                 || rule.temp_shift_k.abs() > 200.0
                 || rule.sat_shift > 0.05);
+        let guide_ref: &F32Image = guide_img.unwrap_or(img);
         let eye_iris_pixels: Option<Vec<(usize, f32)>> =
             if is_eyes_color_mode && w >= 16 && h >= 16 {
-                Some(detect_eye_iris_pixels(img, &eff_map))
+                // Prefer exact 478-point iris polygon intersection with open-eye aperture.
+                let lm_iris = landmarks
+                    .filter(|fs| !fs.is_empty())
+                    .map(|fs| rasterize_iris_pixels_fullres(fs, guide_ref))
+                    .filter(|px| !px.is_empty());
+                Some(lm_iris.unwrap_or_else(|| detect_eye_iris_pixels(guide_ref, &eff_map)))
             } else {
                 None
             };
         let is_eyes_target_fallback =
             key == "eyes" && target_srgb.is_some() && eye_iris_pixels.is_none();
         let eye_p90 = if is_eyes_target_fallback {
-            eye_p90_luma(img, &eff_map)
+            eye_p90_luma(guide_ref, &eff_map)
         } else {
             1.0
         };
         let is_hair_target = key == "hair" && target_srgb.is_some();
         let hair_p90 = if is_hair_target {
-            hair_p90_luma(img, &eff_map)
+            hair_p90_luma(guide_ref, &eff_map)
         } else {
             0.45
         };

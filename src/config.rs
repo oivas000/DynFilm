@@ -16,6 +16,8 @@ pub enum ModelSlot {
     SceneParse,
     BodyParse,
     FaceParse,
+    FaceDetect,
+    FaceLandmark,
 }
 
 impl ModelSlot {
@@ -27,6 +29,8 @@ impl ModelSlot {
             ModelSlot::SceneParse => "scene-parse",
             ModelSlot::BodyParse => "body-parse",
             ModelSlot::FaceParse => "face-parse",
+            ModelSlot::FaceDetect => "face-detect",
+            ModelSlot::FaceLandmark => "face-landmark",
         }
     }
 }
@@ -215,6 +219,32 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
             "https://huggingface.co/Xenova/face-parsing/resolve/main/onnx/model.onnx",
         ),
         sha256: Some("6d4e67af60ff78184745ebf74cc15163c0adc27d45cdeba31e3a03d1096fb8c3"),
+        recommended: true,
+    },
+    ModelSpec {
+        id: "yunet-2023mar",
+        slot: ModelSlot::FaceDetect,
+        filename: "yunet-2023mar.onnx",
+        license: "MIT",
+        input_size: 640,
+        description: "YuNet fast multi-face detector with 5 keypoints (228 KB, MIT)",
+        download_url: Some(
+            "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
+        ),
+        sha256: Some("8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"),
+        recommended: true,
+    },
+    ModelSpec {
+        id: "face-landmarker-478",
+        slot: ModelSlot::FaceLandmark,
+        filename: "face-landmarker-478.onnx",
+        license: "Apache 2.0",
+        input_size: 256,
+        description: "MediaPipe 478-point face & iris landmarker (4.7 MB, Apache 2.0)",
+        download_url: Some(
+            "https://huggingface.co/naklitechie/face-landmarks-onnx/resolve/main/face_landmarks.onnx",
+        ),
+        sha256: Some("f38c3321ceffbc9e95103480ad38cc3f52e7e1bde2bcee7cd9355d0b9138ac0c"),
         recommended: true,
     },
 ];

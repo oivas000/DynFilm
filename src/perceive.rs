@@ -24,6 +24,43 @@ pub trait SceneModel: Send + Sync {
     fn embed(&mut self, img: &RgbImage) -> Result<Vec<f32>>;
 }
 
+/// Detected face bounding box and 5 keypoints in full-image pixel coordinates.
+/// Keypoint order (YuNet): `[right_eye, left_eye, nose, right_mouth, left_mouth]`
+/// where `right_eye` is the subject's right eye (viewer's left).
+#[derive(Debug, Clone, Copy)]
+pub struct DetectedFace {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub score: f32,
+    pub kps: [(f32, f32); 5],
+}
+
+/// 478-point facial landmark set (including 10 iris landmarks at indices `468..478`)
+/// stored in normalized `[0.0, 1.0]` coordinates relative to the full oriented image.
+#[derive(Debug, Clone)]
+pub struct FaceLandmarkSet {
+    pub presence: f32,
+    pub points: Vec<[f32; 3]>,
+}
+
+/// Multi-face detector returning bounding boxes and 5 alignment keypoints.
+pub trait FaceDetectModel: Send + Sync {
+    fn id(&self) -> &str;
+    fn detect_faces(&mut self, img: &RgbImage) -> Result<Vec<DetectedFace>>;
+}
+
+/// 478-point face & iris landmark model run on a roll-aligned square face crop.
+pub trait FaceLandmarkModel: Send + Sync {
+    fn id(&self) -> &str;
+    fn predict_landmarks(
+        &mut self,
+        img: &RgbImage,
+        face: &DetectedFace,
+    ) -> Result<FaceLandmarkSet>;
+}
+
 /// Multi-class semantic/part segmentation model returning softmax probabilities grouped by key.
 pub trait ParseModel: Send + Sync {
     fn id(&self) -> &str;
@@ -78,6 +115,28 @@ pub fn load_scene_parse_model(
     };
     let path = cfg.model_path(spec);
     build_onnx_parse(spec, &path, budget).map(Some)
+}
+
+pub fn load_face_detect_model(
+    cfg: &AppConfig,
+    budget: &ResourceBudget,
+) -> Result<Option<Box<dyn FaceDetectModel>>> {
+    let Some(spec) = cfg.find_installed_model(ModelSlot::FaceDetect) else {
+        return Ok(None);
+    };
+    let path = cfg.model_path(spec);
+    build_onnx_face_detect(spec, &path, budget).map(Some)
+}
+
+pub fn load_face_landmark_model(
+    cfg: &AppConfig,
+    budget: &ResourceBudget,
+) -> Result<Option<Box<dyn FaceLandmarkModel>>> {
+    let Some(spec) = cfg.find_installed_model(ModelSlot::FaceLandmark) else {
+        return Ok(None);
+    };
+    let path = cfg.model_path(spec);
+    build_onnx_face_landmark(spec, &path, budget).map(Some)
 }
 
 pub fn load_body_parse_model(
@@ -489,6 +548,301 @@ mod onnx_impl {
         }
     }
 
+    pub struct OnnxFaceDetectRunner {
+        id: String,
+        input_size: u32,
+        session: Session,
+    }
+
+    impl OnnxFaceDetectRunner {
+        pub fn open(spec: &ModelSpec, path: &Path, budget: &ResourceBudget) -> Result<Self> {
+            let session = build_session(path, budget)?;
+            Ok(Self {
+                id: spec.id.to_string(),
+                input_size: spec.input_size,
+                session,
+            })
+        }
+    }
+
+    impl FaceDetectModel for OnnxFaceDetectRunner {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn detect_faces(&mut self, img: &RgbImage) -> Result<Vec<DetectedFace>> {
+            let (orig_w, orig_h) = (img.width() as f32, img.height() as f32);
+            let s = self.input_size as usize;
+            let scale = s as f32 / orig_w.max(orig_h).max(1.0);
+            let new_w = ((orig_w * scale).round() as usize).clamp(1, s);
+            let new_h = ((orig_h * scale).round() as usize).clamp(1, s);
+            let resized = image::imageops::resize(
+                img,
+                new_w as u32,
+                new_h as u32,
+                image::imageops::FilterType::Triangle,
+            );
+            // OpenCV YuNet expects NCHW BGR in [0.0, 255.0], zero-padded on bottom/right.
+            let plane = s * s;
+            let mut input_data = vec![0.0f32; 3 * plane];
+            for y in 0..new_h {
+                for x in 0..new_w {
+                    let px = resized.get_pixel(x as u32, y as u32);
+                    let idx = y * s + x;
+                    input_data[idx] = px[2] as f32;
+                    input_data[plane + idx] = px[1] as f32;
+                    input_data[2 * plane + idx] = px[0] as f32;
+                }
+            }
+
+            let input_tensor = Tensor::from_array(([1usize, 3, s, s], input_data))
+                .map_err(|e| anyhow::anyhow!("failed to create YuNet input tensor: {e}"))?;
+            let outputs = self
+                .session
+                .run(ort::inputs![input_tensor])
+                .map_err(|e| anyhow::anyhow!("YuNet inference failed: {e}"))?;
+
+            let score_thresh = 0.55f32;
+            let mut cands: Vec<DetectedFace> = Vec::new();
+            for stride in [8usize, 16, 32] {
+                let cols = s / stride;
+                let rows = s / stride;
+                let n = cols * rows;
+                let Some(cls_v) = outputs.get(&format!("cls_{stride}")) else {
+                    continue;
+                };
+                let Some(obj_v) = outputs.get(&format!("obj_{stride}")) else {
+                    continue;
+                };
+                let Some(bbox_v) = outputs.get(&format!("bbox_{stride}")) else {
+                    continue;
+                };
+                let Some(kps_v) = outputs.get(&format!("kps_{stride}")) else {
+                    continue;
+                };
+                let (_, cls) = cls_v
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("YuNet cls_{stride} extract failed: {e}"))?;
+                let (_, obj) = obj_v
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("YuNet obj_{stride} extract failed: {e}"))?;
+                let (_, bbox) = bbox_v
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("YuNet bbox_{stride} extract failed: {e}"))?;
+                let (_, kps) = kps_v
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("YuNet kps_{stride} extract failed: {e}"))?;
+                if cls.len() < n || obj.len() < n || bbox.len() < n * 4 || kps.len() < n * 10 {
+                    continue;
+                }
+                let st = stride as f32;
+                let inv_scale = 1.0 / scale.max(1e-6);
+                for row in 0..rows {
+                    for col in 0..cols {
+                        let i = row * cols + col;
+                        let score = (cls[i].clamp(0.0, 1.0) * obj[i].clamp(0.0, 1.0)).sqrt();
+                        if score < score_thresh {
+                            continue;
+                        }
+                        let cx = (col as f32 + bbox[i * 4]) * st;
+                        let cy = (row as f32 + bbox[i * 4 + 1]) * st;
+                        let bw = bbox[i * 4 + 2].clamp(-10.0, 10.0).exp() * st;
+                        let bh = bbox[i * 4 + 3].clamp(-10.0, 10.0).exp() * st;
+                        let x0 = ((cx - bw * 0.5) * inv_scale).clamp(0.0, orig_w);
+                        let y0 = ((cy - bh * 0.5) * inv_scale).clamp(0.0, orig_h);
+                        let x1 = ((cx + bw * 0.5) * inv_scale).clamp(0.0, orig_w);
+                        let y1 = ((cy + bh * 0.5) * inv_scale).clamp(0.0, orig_h);
+                        if x1 - x0 < 8.0 || y1 - y0 < 8.0 {
+                            continue;
+                        }
+                        let mut pts = [(0.0f32, 0.0f32); 5];
+                        for k in 0..5 {
+                            pts[k] = (
+                                ((col as f32 + kps[i * 10 + k * 2]) * st * inv_scale)
+                                    .clamp(0.0, orig_w),
+                                ((row as f32 + kps[i * 10 + k * 2 + 1]) * st * inv_scale)
+                                    .clamp(0.0, orig_h),
+                            );
+                        }
+                        cands.push(DetectedFace {
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            score,
+                            kps: pts,
+                        });
+                    }
+                }
+            }
+
+            // Greedy NMS sorted by descending confidence, then return largest faces first.
+            cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+            let mut kept: Vec<DetectedFace> = Vec::new();
+            for c in cands {
+                let overlaps = kept.iter().any(|k| face_iou(&c, k) > 0.30);
+                if !overlaps {
+                    kept.push(c);
+                    if kept.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+            kept.sort_by(|a, b| {
+                let area_a = (a.x1 - a.x0) * (a.y1 - a.y0);
+                let area_b = (b.x1 - b.x0) * (b.y1 - b.y0);
+                area_b.total_cmp(&area_a)
+            });
+            Ok(kept)
+        }
+    }
+
+    fn face_iou(a: &DetectedFace, b: &DetectedFace) -> f32 {
+        let ix0 = a.x0.max(b.x0);
+        let iy0 = a.y0.max(b.y0);
+        let ix1 = a.x1.min(b.x1);
+        let iy1 = a.y1.min(b.y1);
+        let iw = (ix1 - ix0).max(0.0);
+        let ih = (iy1 - iy0).max(0.0);
+        let inter = iw * ih;
+        let area_a = (a.x1 - a.x0).max(0.0) * (a.y1 - a.y0).max(0.0);
+        let area_b = (b.x1 - b.x0).max(0.0) * (b.y1 - b.y0).max(0.0);
+        inter / (area_a + area_b - inter).max(1e-6)
+    }
+
+    pub struct OnnxFaceLandmarkRunner {
+        id: String,
+        input_size: u32,
+        session: Session,
+    }
+
+    impl OnnxFaceLandmarkRunner {
+        pub fn open(spec: &ModelSpec, path: &Path, budget: &ResourceBudget) -> Result<Self> {
+            let session = build_session(path, budget)?;
+            Ok(Self {
+                id: spec.id.to_string(),
+                input_size: spec.input_size,
+                session,
+            })
+        }
+    }
+
+    impl FaceLandmarkModel for OnnxFaceLandmarkRunner {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn predict_landmarks(
+            &mut self,
+            img: &RgbImage,
+            face: &DetectedFace,
+        ) -> Result<FaceLandmarkSet> {
+            let (orig_w, orig_h) = (img.width() as f32, img.height() as f32);
+            let s = self.input_size as usize;
+            let sf = s as f32;
+
+            // Compute roll angle from YuNet eye keypoints so tilted heads are aligned upright.
+            let dx_eye = face.kps[1].0 - face.kps[0].0;
+            let dy_eye = face.kps[1].1 - face.kps[0].1;
+            let eye_dist = (dx_eye * dx_eye + dy_eye * dy_eye).sqrt();
+            let roll = if eye_dist > 4.0 {
+                dy_eye.atan2(dx_eye)
+            } else {
+                0.0
+            };
+            let cos_r = roll.cos();
+            let sin_r = roll.sin();
+
+            let cx = 0.5 * (face.x0 + face.x1);
+            let cy = 0.5 * (face.y0 + face.y1);
+            let bw = (face.x1 - face.x0).max(1.0);
+            let bh = (face.y1 - face.y0).max(1.0);
+            // Generous square crop keeps chin, brows, and side-profile landmarks inside frame.
+            let side = (bw.max(bh) * 1.55).max(32.0);
+            let half = side * 0.5;
+            let inv_s = side / sf;
+
+            // Sample rotated NHWC RGB [0.0, 1.0] patch with bilinear interpolation.
+            let mut input_data = vec![0.0f32; s * s * 3];
+            let max_x = (img.width().saturating_sub(1)) as f32;
+            let max_y = (img.height().saturating_sub(1)) as f32;
+            for py in 0..s {
+                let ly = (py as f32 + 0.5) * inv_s - half;
+                for px in 0..s {
+                    let lx = (px as f32 + 0.5) * inv_s - half;
+                    let sx = cx + lx * cos_r - ly * sin_r;
+                    let sy = cy + lx * sin_r + ly * cos_r;
+                    let sx_c = sx.clamp(0.0, max_x);
+                    let sy_c = sy.clamp(0.0, max_y);
+                    let x0 = sx_c.floor() as u32;
+                    let y0 = sy_c.floor() as u32;
+                    let x1 = (x0 + 1).min(img.width().saturating_sub(1));
+                    let y1 = (y0 + 1).min(img.height().saturating_sub(1));
+                    let fx = sx_c - x0 as f32;
+                    let fy = sy_c - y0 as f32;
+                    let p00 = img.get_pixel(x0, y0);
+                    let p10 = img.get_pixel(x1, y0);
+                    let p01 = img.get_pixel(x0, y1);
+                    let p11 = img.get_pixel(x1, y1);
+                    let off = (py * s + px) * 3;
+                    for c in 0..3 {
+                        let v0 = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+                        let v1 = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+                        input_data[off + c] = (v0 * (1.0 - fy) + v1 * fy) / 255.0;
+                    }
+                }
+            }
+
+            let input_tensor = Tensor::from_array(([1usize, s, s, 3], input_data))
+                .map_err(|e| anyhow::anyhow!("failed to create FaceLandmarker input: {e}"))?;
+            let outputs = self
+                .session
+                .run(ort::inputs![input_tensor])
+                .map_err(|e| anyhow::anyhow!("FaceLandmarker inference failed: {e}"))?;
+
+            let (_, raw_lm) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow::anyhow!("FaceLandmarker landmarks extract failed: {e}"))?;
+            if raw_lm.len() < 478 * 3 {
+                bail!("unexpected FaceLandmarker output length: {}", raw_lm.len());
+            }
+            let presence = if let Some(pres_v) = outputs.get("Identity_1") {
+                if let Ok((_, raw_p)) = pres_v.try_extract_tensor::<f32>() {
+                    let v = raw_p.first().copied().unwrap_or(0.0);
+                    1.0 / (1.0 + (-v).exp())
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            // Auto-detect pixel ([0, 256]) vs normalized ([0, 1]) coordinates.
+            let mut max_xy = 0.0f32;
+            for i in 0..478 {
+                max_xy = max_xy.max(raw_lm[i * 3].abs()).max(raw_lm[i * 3 + 1].abs());
+            }
+            let coord_scale = if max_xy > 2.0 { 1.0 / sf } else { 1.0 };
+
+            let mut points = Vec::with_capacity(478);
+            let inv_w = 1.0 / orig_w.max(1.0);
+            let inv_h = 1.0 / orig_h.max(1.0);
+            for i in 0..478 {
+                let lx = (raw_lm[i * 3] * coord_scale - 0.5) * side;
+                let ly = (raw_lm[i * 3 + 1] * coord_scale - 0.5) * side;
+                let lz = raw_lm[i * 3 + 2] * coord_scale * side;
+                let ox = cx + lx * cos_r - ly * sin_r;
+                let oy = cy + lx * sin_r + ly * cos_r;
+                points.push([
+                    (ox * inv_w).clamp(0.0, 1.0),
+                    (oy * inv_h).clamp(0.0, 1.0),
+                    lz * inv_w,
+                ]);
+            }
+            Ok(FaceLandmarkSet { presence, points })
+        }
+    }
+
     fn imagenet_nchw(img: &RgbImage) -> Vec<f32> {
         let (w, h) = (img.width() as usize, img.height() as usize);
         let plane = w * h;
@@ -540,6 +894,28 @@ fn build_onnx_scene(
 }
 
 #[cfg(feature = "onnx")]
+fn build_onnx_face_detect(
+    spec: &ModelSpec,
+    path: &Path,
+    budget: &ResourceBudget,
+) -> Result<Box<dyn FaceDetectModel>> {
+    Ok(Box::new(onnx_impl::OnnxFaceDetectRunner::open(
+        spec, path, budget,
+    )?))
+}
+
+#[cfg(feature = "onnx")]
+fn build_onnx_face_landmark(
+    spec: &ModelSpec,
+    path: &Path,
+    budget: &ResourceBudget,
+) -> Result<Box<dyn FaceLandmarkModel>> {
+    Ok(Box::new(onnx_impl::OnnxFaceLandmarkRunner::open(
+        spec, path, budget,
+    )?))
+}
+
+#[cfg(feature = "onnx")]
 fn build_onnx_parse(
     spec: &ModelSpec,
     path: &Path,
@@ -580,6 +956,30 @@ fn build_onnx_scene(
     _path: &Path,
     _budget: &ResourceBudget,
 ) -> Result<Box<dyn SceneModel>> {
+    bail!(
+        "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
+        spec.id
+    )
+}
+
+#[cfg(not(feature = "onnx"))]
+fn build_onnx_face_detect(
+    spec: &ModelSpec,
+    _path: &Path,
+    _budget: &ResourceBudget,
+) -> Result<Box<dyn FaceDetectModel>> {
+    bail!(
+        "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
+        spec.id
+    )
+}
+
+#[cfg(not(feature = "onnx"))]
+fn build_onnx_face_landmark(
+    spec: &ModelSpec,
+    _path: &Path,
+    _budget: &ResourceBudget,
+) -> Result<Box<dyn FaceLandmarkModel>> {
     bail!(
         "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
         spec.id

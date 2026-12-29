@@ -15,16 +15,18 @@ use dynfilm::matte::{
     GrayMap, build_anti_halo_plate, cleanup_matte_morphology, guided_filter_color,
 };
 use dynfilm::perceive::{
-    fetch_model, load_body_parse_model, load_depth_model, load_face_parse_model,
+    FaceLandmarkSet, fetch_model, load_body_parse_model, load_depth_model,
+    load_face_detect_model, load_face_landmark_model, load_face_parse_model,
     load_matting_model, load_scene_model, load_scene_parse_model, print_model_status,
     verify_models,
 };
 use dynfilm::qa::{collect_warnings, write_debug_contact_sheet};
 use dynfilm::recipe::{Recipe, recipe_name_from_path};
 use dynfilm::regions::{
-    apply_region_adjustments, build_region_masks, collect_needed_regions,
-    ensure_body_parse_cached, ensure_face_parse_cached, ensure_scene_parse_cached,
-    needs_body_parse, needs_face_parse, needs_scene_parse, print_supported_regions,
+    apply_region_adjustments_with_guide, build_region_masks, collect_needed_regions,
+    ensure_body_parse_cached, ensure_face_parse_cached, ensure_landmarks_cached,
+    ensure_scene_parse_cached, landmarks_model_key, load_cached_landmarks, needs_body_parse,
+    needs_face_parse, needs_scene_parse, print_supported_regions,
 };
 use dynfilm::resources::ResourceBudget;
 use dynfilm::solver::{DepthStats, MatteStats, ResolvedPlan, solve};
@@ -548,7 +550,7 @@ fn cmd_apply(
     if !need_face_jobs.is_empty() {
         let b = ResourceBudget::detect();
         if let Some(mut parser) = load_face_parse_model(cfg, &b)? {
-            for idx in need_face_jobs {
+            for &idx in &need_face_jobs {
                 let j = &jobs[idx];
                 let needed = collect_needed_regions(&j.recipe.regions);
                 let rgb = load_oriented_rgb(&j.src)?;
@@ -566,6 +568,34 @@ fn cmd_apply(
                     body_face_box.as_ref(),
                     &cache,
                     parser.as_mut(),
+                )?;
+            }
+        }
+    }
+
+    // Pass 4b: Tiny YuNet face detector + MediaPipe 478-point iris/lip/brow landmarker (~5 MB total).
+    // Drops both ONNX sessions immediately before Pass 5 rendering!
+    let face_detect_id = cfg.find_installed_model(ModelSlot::FaceDetect).map(|s| s.id);
+    let face_landmark_id = cfg.find_installed_model(ModelSlot::FaceLandmark).map(|s| s.id);
+    let landmarks_key = match (face_detect_id, face_landmark_id) {
+        (Some(d), Some(l)) => Some(landmarks_model_key(d, l)),
+        _ => None,
+    };
+    if !need_face_jobs.is_empty() && landmarks_key.is_some() {
+        let b = ResourceBudget::detect();
+        if let (Some(mut detector), Some(mut landmarker)) = (
+            load_face_detect_model(cfg, &b)?,
+            load_face_landmark_model(cfg, &b)?,
+        ) {
+            for idx in &need_face_jobs {
+                let j = &jobs[*idx];
+                let rgb = load_oriented_rgb(&j.src)?;
+                ensure_landmarks_cached(
+                    &rgb,
+                    &j.hash,
+                    &cache,
+                    detector.as_mut(),
+                    landmarker.as_mut(),
                 )?;
             }
         }
@@ -591,6 +621,7 @@ fn cmd_apply(
             scene_parse_id,
             body_parse_id,
             face_parse_id,
+            landmarks_key.as_deref(),
             save_grade,
             debug,
             no_blur,
@@ -624,6 +655,7 @@ fn render_cached_job(
     scene_parse_id: Option<&str>,
     body_parse_id: Option<&str>,
     face_parse_id: Option<&str>,
+    landmarks_key: Option<&str>,
     save_grade: bool,
     debug: bool,
     no_blur: bool,
@@ -737,6 +769,11 @@ fn render_cached_job(
 
     // Build compact region masks from cached parse maps (no ONNX session needed here!)
     let needed_regions = collect_needed_regions(&recipe.regions);
+    let cached_landmarks: Option<Vec<FaceLandmarkSet>> = if needs_face_parse(&needed_regions) {
+        landmarks_key.and_then(|k| load_cached_landmarks(cache, src_hash, k))
+    } else {
+        None
+    };
     let region_masks = if !needed_regions.is_empty() {
         Some(build_region_masks(
             &rgb,
@@ -748,9 +785,18 @@ fn render_cached_job(
             scene_parse_id,
             body_parse_id,
             face_parse_id,
+            cached_landmarks.as_deref(),
             None,
             None,
         )?)
+    } else {
+        None
+    };
+    // Keep an ungraded linear guide ONLY when eye/hair region detection needs recipe-independent pixels.
+    let needs_ungraded_guide =
+        needed_regions.contains("eyes") || needed_regions.contains("hair");
+    let ungraded_guide = if needs_ungraded_guide {
+        Some(F32Image::from_rgb8_linear(&rgb))
     } else {
         None
     };
@@ -819,6 +865,8 @@ fn render_cached_job(
             refined_matte.as_ref(),
             depth_map.as_ref(),
             region_masks.as_ref(),
+            ungraded_guide.as_ref(),
+            cached_landmarks.as_deref(),
             &plan,
             &mut final_f32,
             debug_source.as_ref(),
@@ -893,6 +941,8 @@ fn render_cached_job(
             refined_matte.as_ref(),
             depth_map.as_ref(),
             region_masks.as_ref(),
+            ungraded_guide.as_ref(),
+            cached_landmarks.as_deref(),
             &plan,
             &mut final_f32,
             debug_source.as_ref(),
@@ -912,6 +962,8 @@ fn finish_job_output(
     refined_matte: Option<&GrayMap>,
     depth_map: Option<&GrayMap>,
     region_masks: Option<&std::collections::BTreeMap<String, GrayMap>>,
+    ungraded_guide: Option<&F32Image>,
+    landmarks: Option<&[FaceLandmarkSet]>,
     plan: &ResolvedPlan,
     final_f32: &mut F32Image,
     debug_source: Option<&RgbImage>,
@@ -920,7 +972,13 @@ fn finish_job_output(
 ) -> Result<()> {
     let mut region_report = Vec::new();
     if let Some(masks) = region_masks {
-        region_report = apply_region_adjustments(final_f32, &recipe.regions, masks);
+        region_report = apply_region_adjustments_with_guide(
+            final_f32,
+            ungraded_guide,
+            &recipe.regions,
+            masks,
+            landmarks,
+        );
     }
 
     final_f32.save_with_format(out_path, quality)?;

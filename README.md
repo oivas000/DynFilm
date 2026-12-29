@@ -73,13 +73,15 @@ Only needed when using semantic regions, `--auto-scene`, or optical depth bokeh:
 | `siglip2-base-384` | `scene` | ~92 MB | 384 px | Apache 2.0 | INT8 vision embeddings for `--auto-scene` recipe matching |
 | `segformer-b5-ade-640` | `scene-parse` | ~325 MB | 640 px | NVIDIA MIT/NC | 150-class scene parsing (`sky`, `night_sky`, `water`, `foliage`, `buildings`, etc.) |
 | `segformer-b2-clothes` | `body-parse` | ~105 MB | 512 px | MIT | Full-body clothes & skin parsing (`clothing`, arms, legs, face box, hair, hat) |
-| `face-parsing-b5` | `face-parse` | ~325 MB | 512 px | MIT / NC | 19-class tight-crop portrait parsing (`face`, `skin`, `eyes`, `eyebrows`, `lips`, `mouth`/`teeth`, `neck`) |
+| `face-parsing-b5` | `face-parse` | ~325 MB | 512 px | MIT / NC | 19-class tight-crop portrait parsing (`face`, `skin`, `neck`, fallback parts) |
+| `yunet-2023mar` | `face-detect` | ~228 KB | 640 px | MIT | Fast multi-face detector with 5 alignment keypoints (tilted/small/multiple faces) |
+| `face-landmarker-478` | `face-landmark` | ~4.7 MB | 256 px | Apache 2.0 | 478-point roll-aligned face & iris landmarker (exact `eyes`/iris, `lips`, `mouth`, `eyebrows`) |
 
 Optional registry alternatives are also supported (e.g., `birefnet-portrait`, `segformer-b3-ade-512`, `ben2`, `rmbg-2.0`, `depth-anything-3`, `depth-pro`, `siglip2-naflex`, `mobileclip2-int8`). Run `dynfilm models list` to inspect installed status and slots.
 
 ### Memory & Performance Design
 
-- **Single-model batch passes:** `apply` runs Pass 0 (`scene`) → Pass 1 (`matting`) → Pass 2 (`depth`) → Pass 3 (`scene-parse`) → Pass 3b (`body-parse`) → Pass 4 (`face-parse`) → Pass 5 (render), dropping each ONNX session before loading the next.
+- **Single-model batch passes:** `apply` runs Pass 0 (`scene`) → Pass 1 (`matting`) → Pass 2 (`depth`) → Pass 3 (`scene-parse`) → Pass 3b (`body-parse`) → Pass 4 (`face-parse`) → Pass 4b (`face-detect` + `face-landmark`) → Pass 5 (render), dropping each ONNX session before loading the next.
 - **Zero wasted inference:** recipes without blur or region rules skip loading perception models entirely.
 - **Automatic resource budget:** `sysinfo` detects free RAM and CPU cores at runtime (Windows, macOS, Linux, FreeBSD), tuning ORT threads, arena settings, mask scale, and depth-band bokeh automatically.
 - **Persistent mask cache:** computed maps are cached per image SHA-256 + model ID, so tweaking a recipe or re-rendering is nearly instant.

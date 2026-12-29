@@ -14,14 +14,18 @@ pub mod cache;
 pub mod cloth;
 pub mod common;
 pub mod eyes;
+pub mod landmarks;
 pub mod scene;
 pub mod skin;
 pub mod teeth;
 
-pub use apply::apply_region_adjustments;
+pub use apply::{apply_region_adjustments, apply_region_adjustments_with_guide};
 pub use cache::{
     ensure_body_parse_cached, ensure_face_parse_cached, ensure_scene_parse_cached,
     needs_body_parse, needs_face_parse, needs_scene_parse,
+};
+pub use landmarks::{
+    ensure_landmarks_cached, landmarks_model_key, load_cached_landmarks,
 };
 
 use crate::cache::DiskCache;
@@ -107,8 +111,9 @@ pub fn collect_needed_regions(rules: &BTreeMap<String, RegionRule>) -> BTreeSet<
 }
 
 /// Builds all needed region masks at a compact working resolution (`<= 1024 px` long edge)
-/// from cached semantic/face parse outputs (and/or live parsers if provided), with pure-Rust
-/// fallbacks for missing models or derived regions (`night_sky`, `teeth`, `clouds`, etc.).
+/// from cached semantic/face parse outputs (and/or live parsers if provided), refined with
+/// exact 478-point facial landmarks when available so `skin`/`lips`/`mouth`/`teeth`/`eyes`/
+/// `eyebrows` share one gap-free partition.
 #[allow(clippy::too_many_arguments)]
 pub fn build_region_masks(
     src_rgb: &RgbImage,
@@ -120,6 +125,7 @@ pub fn build_region_masks(
     scene_parse_id: Option<&str>,
     body_parse_id: Option<&str>,
     face_parse_id: Option<&str>,
+    landmarks: Option<&[crate::perceive::FaceLandmarkSet]>,
     scene_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
     face_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
 ) -> Result<BTreeMap<String, GrayMap>> {
@@ -128,7 +134,7 @@ pub fn build_region_masks(
     let work_matte = matte.map(|m| m.resize_bilinear(w, h));
     let work_depth = depth.map(|d| d.resize_bilinear(w, h));
 
-    let raw = cache::load_raw_parse_maps(
+    let mut raw = cache::load_raw_parse_maps(
         src_rgb,
         &work_rgb,
         src_hash,
@@ -143,6 +149,12 @@ pub fn build_region_masks(
         face_parser,
     )?;
 
+    if let Some(lm) = landmarks
+        && !lm.is_empty()
+    {
+        inject_landmarks_into_raw(&mut raw, w, h, lm);
+    }
+
     let mut out: BTreeMap<String, GrayMap> = BTreeMap::new();
     for key in needed {
         if let Some(m) = resolve_single_mask(
@@ -156,6 +168,56 @@ pub fn build_region_masks(
         }
     }
     Ok(out)
+}
+
+/// Replaces coarse `face-parsing-b5` part blobs with exact 478-point landmark polygons and
+/// reclaims any boundary sliver that `face-parsing-b5` over-assigned to lips/brows/eyes/mouth
+/// back into `skin_face` so `skin` and facial parts form a gap-free partition.
+fn inject_landmarks_into_raw(
+    raw: &mut BTreeMap<String, GrayMap>,
+    w: u32,
+    h: u32,
+    landmarks: &[crate::perceive::FaceLandmarkSet],
+) {
+    let n = (w as usize) * (h as usize);
+    let mut reclaimed = vec![0.0f32; n];
+    let pairs: [(&str, GrayMap); 4] = [
+        ("eyes", landmarks::rasterize_eye_aperture_mask(landmarks, w, h)),
+        ("lips", landmarks::rasterize_lips_mask(landmarks, w, h)),
+        ("mouth", landmarks::rasterize_mouth_mask(landmarks, w, h)),
+        ("eyebrows", landmarks::rasterize_eyebrows_mask(landmarks, w, h)),
+    ];
+    for (key, lm_map) in pairs {
+        if let Some(old) = raw.get(key)
+            && old.data.len() == n
+        {
+            for i in 0..n {
+                // Reclaim pixels that coarse face-parsing stole from surrounding face skin
+                // (e.g. thin halo around lips/eyebrows in monochrome selective-color edits).
+                let diff = (old.data[i] - lm_map.data[i]).max(0.0);
+                if diff > reclaimed[i] {
+                    reclaimed[i] = diff;
+                }
+            }
+        }
+        raw.insert(key.to_string(), lm_map);
+    }
+    if reclaimed.iter().any(|&v| v > 1e-3) {
+        if let Some(sf) = raw.get_mut("skin_face")
+            && sf.data.len() == n
+        {
+            for i in 0..n {
+                sf.data[i] = (sf.data[i] + reclaimed[i]).clamp(0.0, 1.0);
+            }
+        }
+        if let Some(s) = raw.get_mut("skin")
+            && s.data.len() == n
+        {
+            for i in 0..n {
+                s.data[i] = (s.data[i] + reclaimed[i]).clamp(0.0, 1.0);
+            }
+        }
+    }
 }
 
 pub(crate) fn resolve_single_mask(
