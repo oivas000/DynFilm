@@ -162,15 +162,28 @@ pub fn grade_image_in_memory(src_rgb: &RgbImage, settings: &Value) -> F32Image {
                 + whites * 0.14 * w_wh;
             if tone_delta.abs() > 1e-5 {
                 let target = (l + tone_delta).clamp(0.0, 1.0);
-                if l > 1e-4 {
-                    let ratio = target / l;
+                if target <= l {
+                    let ratio = if l > 1e-5 {
+                        (target / l).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     rs = (rs * ratio).clamp(0.0, 1.0);
                     gs = (gs * ratio).clamp(0.0, 1.0);
                     bs = (bs * ratio).clamp(0.0, 1.0);
                 } else {
-                    rs = target;
-                    gs = target;
-                    bs = target;
+                    // Lift luminance without exploding sub-LSB noise in near-black pixels
+                    // (unclamped `target / l` turned (0,0,2) and (2,0,0) into neon blue/red).
+                    let chroma_scale = if l > 1e-5 {
+                        (target / l).min(1.65)
+                    } else {
+                        1.0
+                    };
+                    let chroma_guard = (l / 0.05).clamp(0.0, 1.0);
+                    let eff_scale = 1.0 + (chroma_scale - 1.0) * chroma_guard;
+                    rs = (target + (rs - l) * eff_scale).clamp(0.0, 1.0);
+                    gs = (target + (gs - l) * eff_scale).clamp(0.0, 1.0);
+                    bs = (target + (bs - l) * eff_scale).clamp(0.0, 1.0);
                 }
             }
 
@@ -608,5 +621,29 @@ mod tests {
         let out = grade_image_in_memory(&img, &settings);
         let px = out.data[0];
         assert!(px[2] < 0.008, "near-black pixel should stay dark/neutral, got {px:?}");
+    }
+
+    #[test]
+    fn shadow_lift_does_not_explode_near_black_noise_chroma() {
+        let mut img = RgbImage::new(2, 1);
+        img.put_pixel(0, 0, Rgb([0, 0, 2]));
+        img.put_pixel(1, 0, Rgb([2, 0, 0]));
+        let settings = json!({
+            "wb": { "mode": "custom", "temp": 6500.0, "tint": 0.0 },
+            "light": { "exposure": 0.0, "contrast": 20.0, "highlights": 0.0, "shadows": 35.0, "whites": 0.0, "blacks": 5.0 },
+            "color": { "vibrance": 30.0, "saturation": 10.0 },
+            "effects": { "dehaze": 15.0 }
+        });
+        let out = grade_image_in_memory(&img, &settings);
+        for (idx, px) in out.data.iter().enumerate() {
+            let sr = linear_to_srgb(px[0]);
+            let sg = linear_to_srgb(px[1]);
+            let sb = linear_to_srgb(px[2]);
+            let chroma = sr.max(sg).max(sb) - sr.min(sg).min(sb);
+            assert!(
+                chroma < 0.08,
+                "near-black pixel {idx} exploded into chroma={chroma:.3}: sRGB=({sr:.3},{sg:.3},{sb:.3})"
+            );
+        }
     }
 }
