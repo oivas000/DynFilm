@@ -41,9 +41,8 @@ pub fn design_with_llm(cfg: &AppConfig, prompt: &str) -> Result<(Recipe, Vec<Str
     let content = post_chat_completions(cfg, &payload)?;
     let json_val = extract_json_object(&content)
         .with_context(|| "LLM response did not contain a valid JSON recipe object")?;
-    let mut recipe: Recipe = serde_json::from_value(json_val)
+    let (recipe, mut warnings) = Recipe::from_value_with_notes(json_val)
         .with_context(|| "LLM response JSON failed recipe deserialization")?;
-    let mut warnings = recipe.validate_and_report();
     warnings.extend(audit_recipe_for_prompt(&recipe, prompt));
     Ok((recipe, warnings))
 }

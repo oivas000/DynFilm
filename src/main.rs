@@ -20,7 +20,7 @@ use dynfilm::perceive::{
     verify_models,
 };
 use dynfilm::qa::{collect_warnings, write_debug_contact_sheet};
-use dynfilm::recipe::Recipe;
+use dynfilm::recipe::{Recipe, recipe_name_from_path};
 use dynfilm::regions::{
     apply_region_adjustments, build_region_masks, collect_needed_regions,
     ensure_body_parse_cached, ensure_face_parse_cached, ensure_scene_parse_cached,
@@ -212,18 +212,18 @@ fn cmd_design(
 ) -> Result<()> {
     // Auto-append `.dynfilm` when the caller omits a file extension (e.g. `-o ./rare-view`).
     let output_path = ensure_recipe_extension(output);
-    let (result_recipe, warnings) = if let Some(ref img_path) = from_image {
+    let (mut result_recipe, warnings) = if let Some(ref img_path) = from_image {
         let rgb = load_oriented_rgb(img_path)?;
         let stats = analyze_image(&rgb);
-        let name = img_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Reference Look");
-        (design_from_image_stats(name, &stats), Vec::new())
+        let name = recipe_name_from_path(&output_path).unwrap_or_else(|| "reference".to_string());
+        (design_from_image_stats(&name, &stats), Vec::new())
     } else if let Some(change) = refine {
         let base_path =
             recipe_path.context("--refine requires -f <existing.dynfilm>")?;
-        let base = Recipe::load(&base_path)?;
+        let (base, load_notes) = Recipe::load_with_notes(&base_path)?;
+        for n in load_notes {
+            eprintln!("[recipe] {n}");
+        }
         if no_llm {
             bail!("--refine requires a local LLM server (omit --no-llm)");
         }
@@ -238,14 +238,18 @@ fn cmd_design(
         bail!("provide a prompt, --refine with -f, or --from-image");
     };
 
+    if let Some(stem) = recipe_name_from_path(&output_path) {
+        result_recipe.name = stem;
+    }
     for w in &warnings {
         eprintln!("[design-warn] {w}");
     }
     result_recipe.save(&output_path)?;
     let region_keys: Vec<&str> = result_recipe.regions.keys().map(String::as_str).collect();
     println!(
-        "Saved recipe \"{}\" to {} (optics={:?}, bg_sat_shift={:+.2}, regions=[{}])",
+        "Saved recipe \"{}\" (schema v{}) to {} (optics={:?}, bg_sat_shift={:+.2}, regions=[{}])",
         result_recipe.name,
+        result_recipe.schema_version,
         output_path.display(),
         result_recipe.optics.mode,
         result_recipe.separation.bg_sat_shift,
@@ -365,7 +369,13 @@ fn cmd_apply(
         None => None,
     };
     let single_recipe = match (recipe_path, auto_recipes.is_some()) {
-        (Some(p), _) => Some(Recipe::load(p)?),
+        (Some(p), _) => {
+            let (r, notes) = Recipe::load_with_notes(p)?;
+            for n in notes {
+                eprintln!("[recipe] {}: {n}", p.display());
+            }
+            Some(r)
+        }
         (None, true) => None,
         (None, false) => Some(Recipe::default()),
     };
@@ -960,7 +970,11 @@ fn resolve_recipe(
     auto_scene_dir: Option<&Path>,
 ) -> Result<(Recipe, String)> {
     if let Some(p) = recipe_path {
-        Ok((Recipe::load(p)?, format!("file: {}", p.display())))
+        let (r, notes) = Recipe::load_with_notes(p)?;
+        for n in notes {
+            eprintln!("[recipe] {}: {n}", p.display());
+        }
+        Ok((r, format!("file: {}", p.display())))
     } else if let Some(dir) = auto_scene_dir {
         let recipes = load_recipe_dir(dir)?;
         let budget = ResourceBudget::detect();

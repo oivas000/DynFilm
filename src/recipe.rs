@@ -7,6 +7,88 @@ use std::path::Path;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "schema_version",
+    "name",
+    "scene",
+    "wb",
+    "tone",
+    "color",
+    "separation",
+    "optics",
+    "detail",
+    "regions",
+];
+
+/// Returns the recipe name derived from a file path's stem (filename without extension).
+pub fn recipe_name_from_path(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?.trim();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.chars().take(80).collect())
+    }
+}
+
+/// Migrates a raw recipe JSON object sequentially to `CURRENT_SCHEMA_VERSION`.
+/// Returns `(original_version, notes)`.
+///
+/// Backward-compatibility contract:
+/// - Recipes missing `schema_version` are treated as legacy `v0` and upgraded to `v1`.
+/// - Future releases bump `CURRENT_SCHEMA_VERSION` and append a `vN -> v{N+1}` step here.
+/// - Recipes declaring a version newer than `CURRENT_SCHEMA_VERSION` fail with an upgrade hint.
+pub fn migrate_recipe_json(value: &mut Value) -> Result<(u32, Vec<String>)> {
+    let obj = value
+        .as_object_mut()
+        .context("recipe root must be a JSON/TOML object")?;
+    let orig_version = match obj.get("schema_version") {
+        None | Some(Value::Null) => 0u32,
+        Some(v) => {
+            let num = v
+                .as_u64()
+                .context("`schema_version` must be a non-negative integer")?;
+            u32::try_from(num).context("`schema_version` is out of supported range")?
+        }
+    };
+    if orig_version > CURRENT_SCHEMA_VERSION {
+        bail!(
+            "recipe requires schema_version {orig_version}, but this version of dynfilm supports up to v{CURRENT_SCHEMA_VERSION} — please upgrade dynfilm"
+        );
+    }
+
+    let mut notes = Vec::new();
+    let mut version = orig_version;
+    while version < CURRENT_SCHEMA_VERSION {
+        match version {
+            0 => {
+                notes.push(format!(
+                    "upgraded legacy unversioned recipe (schema v0) -> v{CURRENT_SCHEMA_VERSION}"
+                ));
+            }
+            other => bail!("no migration path registered from schema v{other}"),
+        }
+        version += 1;
+    }
+    obj.insert("schema_version".to_string(), json!(CURRENT_SCHEMA_VERSION));
+    Ok((orig_version, notes))
+}
+
+/// Reports unknown top-level keys so forward-compatible future fields warn instead of failing.
+pub fn detect_unknown_top_level_keys(value: &Value) -> Vec<String> {
+    let Some(obj) = value.as_object() else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    for key in obj.keys() {
+        if !KNOWN_TOP_LEVEL_KEYS.contains(&key.as_str()) {
+            warnings.push(format!(
+                "ignoring unknown top-level field `{key}` (recipe may target a newer dynfilm version)"
+            ));
+        }
+    }
+    warnings
+}
+
 pub const CANONICAL_REGION_KEYS: &[&str] = &[
     "background",
     "far_bg",
@@ -512,11 +594,23 @@ impl RegionRule {
 }
 
 impl Recipe {
-    pub fn load(path: &Path) -> Result<Self> {
+    /// Parses, migrates, and validates a recipe from a raw JSON/TOML `Value`.
+    pub fn from_value_with_notes(mut value: Value) -> Result<(Self, Vec<String>)> {
+        let (_, mut notes) = migrate_recipe_json(&mut value)?;
+        notes.extend(detect_unknown_top_level_keys(&value));
+        let mut recipe: Recipe = serde_json::from_value(value)
+            .context("recipe failed schema validation after migration")?;
+        notes.extend(recipe.validate_and_report());
+        Ok((recipe, notes))
+    }
+
+    /// Loads a recipe from disk, migrating older schema versions and syncing `name`
+    /// to the file's stem (filename without extension). Returns `(recipe, notes)`.
+    pub fn load_with_notes(path: &Path) -> Result<(Self, Vec<String>)> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read recipe file {}", path.display()))?;
         let trimmed = raw.trim_start();
-        let mut recipe: Recipe = if trimmed.starts_with('{')
+        let value: Value = if trimmed.starts_with('{')
             || path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -525,10 +619,20 @@ impl Recipe {
             serde_json::from_str(&raw)
                 .with_context(|| format!("failed to parse JSON recipe {}", path.display()))?
         } else {
-            toml::from_str(&raw)
-                .with_context(|| format!("failed to parse TOML recipe {}", path.display()))?
+            let toml_val: toml::Value = toml::from_str(&raw)
+                .with_context(|| format!("failed to parse TOML recipe {}", path.display()))?;
+            serde_json::to_value(toml_val)
+                .with_context(|| format!("failed to convert TOML recipe {}", path.display()))?
         };
-        recipe.validate_and_clamp();
+        let (mut recipe, notes) = Self::from_value_with_notes(value)?;
+        if let Some(stem) = recipe_name_from_path(path) {
+            recipe.name = stem;
+        }
+        Ok((recipe, notes))
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let (recipe, _) = Self::load_with_notes(path)?;
         Ok(recipe)
     }
 
@@ -540,6 +644,10 @@ impl Recipe {
                 .with_context(|| format!("failed to create directory {}", parent.display()))?;
         }
         let mut clean = self.clone();
+        if let Some(stem) = recipe_name_from_path(path) {
+            clean.name = stem;
+        }
+        clean.schema_version = CURRENT_SCHEMA_VERSION;
         clean.validate_and_clamp();
         let is_toml = path
             .extension()
@@ -688,9 +796,8 @@ impl Recipe {
             bail!("recipe patch must be a JSON object");
         }
         merge_json(&mut base, patch);
-        let mut updated: Recipe =
-            serde_json::from_value(base).context("patched recipe failed schema validation")?;
-        updated.validate_and_clamp();
+        let (updated, _) = Self::from_value_with_notes(base)
+            .context("patched recipe failed schema validation")?;
         Ok(updated)
     }
 
@@ -1028,16 +1135,54 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_json_and_toml() {
+    fn round_trips_json_and_toml_and_syncs_name_to_filename() {
         let dir = tempfile::tempdir().unwrap();
         let mut r = Recipe::default();
-        r.name = "Test Look".to_string();
-        let json_path = dir.path().join("look.dynfilm");
-        let toml_path = dir.path().join("look.toml");
+        r.name = "Different Internal Title".to_string();
+        let json_path = dir.path().join("my-custom-look.dynfilm");
+        let toml_path = dir.path().join("my-custom-look.toml");
         r.save(&json_path).unwrap();
         r.save(&toml_path).unwrap();
-        assert_eq!(Recipe::load(&json_path).unwrap(), r);
-        assert_eq!(Recipe::load(&toml_path).unwrap(), r);
+
+        let loaded_json = Recipe::load(&json_path).unwrap();
+        let loaded_toml = Recipe::load(&toml_path).unwrap();
+        assert_eq!(loaded_json.name, "my-custom-look");
+        assert_eq!(loaded_toml.name, "my-custom-look");
+        assert_eq!(loaded_json.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(loaded_json, loaded_toml);
+    }
+
+    #[test]
+    fn migrates_legacy_unversioned_and_rejects_future_schema() {
+        let legacy = json!({
+            "name": "old",
+            "scene": { "tags": ["general"], "description": "legacy recipe" }
+        });
+        let (r, notes) = Recipe::from_value_with_notes(legacy).unwrap();
+        assert_eq!(r.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(notes.iter().any(|n| n.contains("v0")));
+
+        let future = json!({
+            "schema_version": CURRENT_SCHEMA_VERSION + 99,
+            "name": "future"
+        });
+        let err = Recipe::from_value_with_notes(future).unwrap_err().to_string();
+        assert!(err.contains("upgrade dynfilm"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn warns_and_tolerates_unknown_future_fields() {
+        let val = json!({
+            "schema_version": 1,
+            "name": "forward-compat",
+            "future_experimental_block": { "foo": true }
+        });
+        let (r, notes) = Recipe::from_value_with_notes(val).unwrap();
+        assert_eq!(r.name, "forward-compat");
+        assert!(
+            notes.iter().any(|n| n.contains("future_experimental_block")),
+            "expected warning for unknown key, got {notes:?}"
+        );
     }
 
     #[test]
