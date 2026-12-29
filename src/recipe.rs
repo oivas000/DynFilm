@@ -460,6 +460,8 @@ pub struct RegionRule {
     pub sharpen: f32,
     /// Removes yellow cast and gently lifts luminance (`0.0..=1.0`, ideal for `teeth` and `whites`).
     pub whiten: f32,
+    /// Edge-preserving surface smoothing (`0.0..=1.0`, ideal for natural `skin` smoothing).
+    pub smooth: f32,
     /// Optional absolute target color as hex (`"#rrggbb"`) blended using luminance-preserving
     /// Color mode (works identically regardless of the photo's starting hue).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -492,6 +494,7 @@ impl Default for RegionRule {
             clarity: 0.0,
             sharpen: 0.0,
             whiten: 0.0,
+            smooth: 0.0,
             target_color: None,
             color_blend: 0.0,
             strength: 1.0,
@@ -515,6 +518,7 @@ impl RegionRule {
         self.clarity = finite_clamp(self.clarity, -0.6, 0.8, 0.0);
         self.sharpen = finite_clamp(self.sharpen, 0.0, 1.0, 0.0);
         self.whiten = finite_clamp(self.whiten, 0.0, 1.0, 0.0);
+        self.smooth = finite_clamp(self.smooth, 0.0, 1.0, 0.0);
         self.color_blend = finite_clamp(self.color_blend, 0.0, 1.0, 0.0);
         self.target_color = self
             .target_color
@@ -550,6 +554,7 @@ impl RegionRule {
                 && self.clarity.abs() < 1e-4
                 && self.sharpen < 1e-4
                 && self.whiten < 1e-4
+                && self.smooth < 1e-4
                 && (self.target_color.is_none() || self.color_blend < 1e-4))
     }
 
@@ -569,6 +574,7 @@ impl RegionRule {
             clarity: lerp(self.clarity, other.clarity),
             sharpen: lerp(self.sharpen, other.sharpen),
             whiten: lerp(self.whiten, other.whiten),
+            smooth: lerp(self.smooth, other.smooth),
             target_color: if w >= 0.5 {
                 self.target_color.clone()
             } else {
@@ -906,6 +912,7 @@ impl Recipe {
                     "clarity": { "type": "number", "minimum": -0.6, "maximum": 0.8 },
                     "sharpen": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "whiten": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "smooth": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "target_color": { "type": ["string", "null"] },
                     "color_blend": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },

@@ -7,6 +7,7 @@ use crate::recipe::RegionRule;
 use crate::regions::common::{blend_color_preserve_luma, blur_luma, box_blur_f32, hsv_to_rgb, rgb_to_hsv};
 use crate::regions::eyes::{detect_eye_iris_pixels, eye_p90_luma, sclera_blend_factor};
 use crate::regions::priority_index;
+use crate::regions::skin::apply_region_smooth;
 use crate::regions::teeth::apply_whiten;
 use std::collections::BTreeMap;
 
@@ -56,6 +57,11 @@ pub fn apply_region_adjustments(
         report.push((key.clone(), coverage));
         if active_px == 0 {
             continue;
+        }
+
+        // Edge-preserving surface smoothing (natural skin retouching before local grading).
+        if rule.smooth > 1e-4 {
+            apply_region_smooth(img, &eff_map, rule.smooth, rule.strength);
         }
 
         let fine_blur = if rule.sharpen > 1e-4 {
