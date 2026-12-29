@@ -1108,7 +1108,7 @@ fn build_onnx_matting(
     _budget: &ResourceBudget,
 ) -> Result<Box<dyn MattingModel>> {
     bail!(
-        "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
+        "Model `{}` is present, but `DynFilm` was compiled without the `onnx` feature.",
         spec.id
     )
 }
@@ -1120,7 +1120,7 @@ fn build_onnx_depth(
     _budget: &ResourceBudget,
 ) -> Result<Box<dyn DepthModel>> {
     bail!(
-        "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
+        "Model `{}` is present, but `DynFilm` was compiled without the `onnx` feature.",
         spec.id
     )
 }
@@ -1132,7 +1132,7 @@ fn build_onnx_scene(
     _budget: &ResourceBudget,
 ) -> Result<Box<dyn SceneModel>> {
     bail!(
-        "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
+        "Model `{}` is present, but `DynFilm` was compiled without the `onnx` feature.",
         spec.id
     )
 }
@@ -1144,7 +1144,7 @@ fn build_onnx_face_detect(
     _budget: &ResourceBudget,
 ) -> Result<Box<dyn FaceDetectModel>> {
     bail!(
-        "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
+        "Model `{}` is present, but `DynFilm` was compiled without the `onnx` feature.",
         spec.id
     )
 }
@@ -1156,7 +1156,7 @@ fn build_onnx_face_landmark(
     _budget: &ResourceBudget,
 ) -> Result<Box<dyn FaceLandmarkModel>> {
     bail!(
-        "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
+        "Model `{}` is present, but `DynFilm` was compiled without the `onnx` feature.",
         spec.id
     )
 }
@@ -1168,7 +1168,7 @@ fn build_onnx_iris_refine(
     _budget: &ResourceBudget,
 ) -> Result<Box<dyn IrisRefineModel>> {
     bail!(
-        "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
+        "Model `{}` is present, but `DynFilm` was compiled without the `onnx` feature.",
         spec.id
     )
 }
@@ -1180,7 +1180,7 @@ fn build_onnx_parse(
     _budget: &ResourceBudget,
 ) -> Result<Box<dyn ParseModel>> {
     bail!(
-        "Model `{}` is present, but `dynfilm` was compiled without the `onnx` feature.",
+        "Model `{}` is present, but `DynFilm` was compiled without the `onnx` feature.",
         spec.id
     )
 }

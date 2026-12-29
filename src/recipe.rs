@@ -52,7 +52,7 @@ pub fn migrate_recipe_json(value: &mut Value) -> Result<(u32, Vec<String>)> {
     };
     if orig_version > CURRENT_SCHEMA_VERSION {
         bail!(
-            "recipe requires schema_version {orig_version}, but this version of dynfilm supports up to v{CURRENT_SCHEMA_VERSION} — please upgrade dynfilm"
+            "recipe requires schema_version {orig_version}, but this version of DynFilm supports up to v{CURRENT_SCHEMA_VERSION} — please upgrade DynFilm"
         );
     }
 
@@ -82,7 +82,7 @@ pub fn detect_unknown_top_level_keys(value: &Value) -> Vec<String> {
     for key in obj.keys() {
         if !KNOWN_TOP_LEVEL_KEYS.contains(&key.as_str()) {
             warnings.push(format!(
-                "ignoring unknown top-level field `{key}` (recipe may target a newer dynfilm version)"
+                "ignoring unknown top-level field `{key}` (recipe may target a newer DynFilm version)"
             ));
         }
     }
@@ -1174,7 +1174,7 @@ mod tests {
             "name": "future"
         });
         let err = Recipe::from_value_with_notes(future).unwrap_err().to_string();
-        assert!(err.contains("upgrade dynfilm"), "unexpected error: {err}");
+        assert!(err.contains("upgrade DynFilm"), "unexpected error: {err}");
     }
 
     #[test]

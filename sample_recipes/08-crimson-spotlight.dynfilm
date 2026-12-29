@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "name": "08-crimson-spotlight",
+  "scene": {
+    "tags": [
+      "editorial",
+      "portrait",
+      "vivid"
+    ],
+    "description": "Black and white scene with the clothing recoloured a deep crimson"
+  },
+  "wb": {
+    "strategy": "auto_neutralize",
+    "strength": 0.6,
+    "max_shift_k": 1400,
+    "bias_k": 0,
+    "bias_tint": 0
+  },
+  "tone": {
+    "black_p05_target": 0.05,
+    "mid_p50_target": null,
+    "highlight_p995_ceiling": 0.9,
+    "contrast_feel": "punchy",
+    "preserve_shadow_detail": 0.5,
+    "dehaze_strength": 0.25
+  },
+  "color": {
+    "protect_skin": false,
+    "clean_yellow_whites": 0,
+    "vibrance_boost": 0,
+    "saturation_bias": 0,
+    "shadow_split": {
+      "hue": 0,
+      "strength": 0,
+      "lum": 0
+    },
+    "highlight_split": {
+      "hue": 0,
+      "strength": 0,
+      "lum": 0
+    },
+    "vignette": -18
+  },
+  "separation": {
+    "bg_exposure_ev": 0,
+    "bg_temp_shift_k": 0,
+    "bg_sat_shift": 0
+  },
+  "optics": {
+    "mode": "none",
+    "strength": 0.0,
+    "blades": 8,
+    "blade_curvature": 90.0,
+    "specular_threshold": 0.8,
+    "specular_boost": 0.2,
+    "hotspot_attenuation": 0.24,
+    "anti_halo": true
+  },
+  "detail": {
+    "grain_amount": 8,
+    "clarity": 12,
+    "texture": 8,
+    "sharpen": 22
+  },
+  "regions": {
+    "background": {
+      "sat_shift": -1.0
+    },
+    "skin": {
+      "sat_shift": -1.0
+    },
+    "neck": {
+      "sat_shift": -1.0
+    },
+    "hair": {
+      "sat_shift": -1.0
+    },
+    "eyebrows": {
+      "sat_shift": -1.0
+    },
+    "eyes": {
+      "sat_shift": -1.0
+    },
+    "lips": {
+      "sat_shift": -1.0
+    },
+    "mouth": {
+      "sat_shift": -1.0
+    },
+    "teeth": {
+      "sat_shift": -1.0
+    },
+    "hat": {
+      "sat_shift": -1.0
+    },
+    "clothing": {
+      "target_color": "#b3122e",
+      "color_blend": 0.85,
+      "contrast": 0.1
+    }
+  }
+}

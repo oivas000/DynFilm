@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "name": "04-neon-night-bokeh",
+  "scene": {
+    "tags": [
+      "night",
+      "street",
+      "portrait",
+      "low-key",
+      "vivid"
+    ],
+    "description": "Vivid night lights with cool shadows and strong depth bokeh"
+  },
+  "wb": {
+    "strategy": "preserve_mood",
+    "strength": 0.35,
+    "max_shift_k": 900,
+    "bias_k": -200,
+    "bias_tint": 8
+  },
+  "tone": {
+    "black_p05_target": 0.04,
+    "mid_p50_target": null,
+    "highlight_p995_ceiling": 0.9,
+    "contrast_feel": "punchy",
+    "preserve_shadow_detail": 0.55,
+    "dehaze_strength": 0.6
+  },
+  "color": {
+    "protect_skin": true,
+    "clean_yellow_whites": 0.2,
+    "vibrance_boost": 45,
+    "saturation_bias": 10,
+    "shadow_split": {
+      "hue": 235,
+      "strength": 0.28,
+      "lum": 0
+    },
+    "highlight_split": {
+      "hue": 320,
+      "strength": 0.14,
+      "lum": 0
+    },
+    "vignette": -16
+  },
+  "separation": {
+    "bg_exposure_ev": -0.25,
+    "bg_temp_shift_k": -250,
+    "bg_sat_shift": 0.1
+  },
+  "optics": {
+    "mode": "depth_bokeh",
+    "strength": 0.82,
+    "blades": 8,
+    "blade_curvature": 90.0,
+    "specular_threshold": 0.8,
+    "specular_boost": 0.2,
+    "hotspot_attenuation": 0.24,
+    "anti_halo": true
+  },
+  "detail": {
+    "grain_amount": 9,
+    "clarity": 10,
+    "texture": 6,
+    "sharpen": 18
+  },
+  "regions": {
+    "lights": {
+      "sat_shift": 0.35,
+      "exposure_ev": 0.2
+    },
+    "night_sky": {
+      "temp_shift_k": -500,
+      "sat_shift": 0.15
+    }
+  }
+}

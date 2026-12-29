@@ -1,6 +1,6 @@
 [package]
 name = "dynfilm"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Offline adaptive photo grading and optical bokeh CLI driven by intent-based recipes"
 license = "MIT"

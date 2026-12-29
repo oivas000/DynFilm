@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "name": "02-golden-hour-glow",
+  "scene": {
+    "tags": [
+      "warm",
+      "outdoor",
+      "portrait",
+      "landscape"
+    ],
+    "description": "Warm amber light with golden foliage and soft background blur"
+  },
+  "wb": {
+    "strategy": "preserve_mood",
+    "strength": 0.4,
+    "max_shift_k": 1000,
+    "bias_k": 320,
+    "bias_tint": 3
+  },
+  "tone": {
+    "black_p05_target": 0.06,
+    "mid_p50_target": null,
+    "highlight_p995_ceiling": 0.92,
+    "contrast_feel": "soft",
+    "preserve_shadow_detail": 0.65,
+    "dehaze_strength": 0.15
+  },
+  "color": {
+    "protect_skin": true,
+    "clean_yellow_whites": 0.1,
+    "vibrance_boost": 28,
+    "saturation_bias": 6,
+    "shadow_split": {
+      "hue": 32,
+      "strength": 0.14,
+      "lum": 0
+    },
+    "highlight_split": {
+      "hue": 40,
+      "strength": 0.26,
+      "lum": 0
+    },
+    "vignette": -10
+  },
+  "separation": {
+    "bg_exposure_ev": 0,
+    "bg_temp_shift_k": 250,
+    "bg_sat_shift": 0.05
+  },
+  "optics": {
+    "mode": "depth_bokeh",
+    "strength": 0.55,
+    "blades": 8,
+    "blade_curvature": 90.0,
+    "specular_threshold": 0.8,
+    "specular_boost": 0.2,
+    "hotspot_attenuation": 0.24,
+    "anti_halo": true
+  },
+  "detail": {
+    "grain_amount": 5,
+    "clarity": 4,
+    "texture": 4,
+    "sharpen": 14
+  },
+  "regions": {
+    "foliage": {
+      "hue_shift": -20,
+      "temp_shift_k": 350,
+      "sat_shift": 0.15
+    },
+    "sky": {
+      "temp_shift_k": 500,
+      "sat_shift": 0.1
+    },
+    "skin": {
+      "smooth": 0.3
+    }
+  }
+}

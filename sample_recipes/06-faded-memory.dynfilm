@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "name": "06-faded-memory",
+  "scene": {
+    "tags": [
+      "film",
+      "warm",
+      "soft"
+    ],
+    "description": "Faded vintage film with lifted blacks, muted colour, sepia shadows and grain"
+  },
+  "wb": {
+    "strategy": "fixed_offset",
+    "strength": 0,
+    "max_shift_k": 800,
+    "bias_k": 220,
+    "bias_tint": 4
+  },
+  "tone": {
+    "black_p05_target": 0.12,
+    "mid_p50_target": null,
+    "highlight_p995_ceiling": 0.86,
+    "contrast_feel": "flat",
+    "preserve_shadow_detail": 0.72,
+    "dehaze_strength": 0
+  },
+  "color": {
+    "protect_skin": true,
+    "clean_yellow_whites": 0,
+    "vibrance_boost": 0,
+    "saturation_bias": -22,
+    "shadow_split": {
+      "hue": 32,
+      "strength": 0.24,
+      "lum": 0
+    },
+    "highlight_split": {
+      "hue": 44,
+      "strength": 0.18,
+      "lum": 0
+    },
+    "vignette": -18
+  },
+  "separation": {
+    "bg_exposure_ev": 0,
+    "bg_temp_shift_k": 0,
+    "bg_sat_shift": 0
+  },
+  "optics": {
+    "mode": "none",
+    "strength": 0.0,
+    "blades": 8,
+    "blade_curvature": 90.0,
+    "specular_threshold": 0.8,
+    "specular_boost": 0.2,
+    "hotspot_attenuation": 0.24,
+    "anti_halo": true
+  },
+  "detail": {
+    "grain_amount": 22,
+    "clarity": -8,
+    "texture": 0,
+    "sharpen": 8
+  },
+  "regions": {}
+}

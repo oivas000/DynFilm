@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "name": "05-silver-noir",
+  "scene": {
+    "tags": [
+      "monochrome",
+      "film",
+      "low-key",
+      "street",
+      "portrait"
+    ],
+    "description": "Dramatic black and white with deep tones and visible grain"
+  },
+  "wb": {
+    "strategy": "auto_neutralize",
+    "strength": 0.5,
+    "max_shift_k": 1200,
+    "bias_k": 0,
+    "bias_tint": 0
+  },
+  "tone": {
+    "black_p05_target": 0.04,
+    "mid_p50_target": null,
+    "highlight_p995_ceiling": 0.9,
+    "contrast_feel": "dramatic",
+    "preserve_shadow_detail": 0.4,
+    "dehaze_strength": 0.45
+  },
+  "color": {
+    "protect_skin": false,
+    "clean_yellow_whites": 0,
+    "vibrance_boost": 0,
+    "saturation_bias": -100,
+    "shadow_split": {
+      "hue": 0,
+      "strength": 0,
+      "lum": 0
+    },
+    "highlight_split": {
+      "hue": 0,
+      "strength": 0,
+      "lum": 0
+    },
+    "vignette": -24
+  },
+  "separation": {
+    "bg_exposure_ev": 0,
+    "bg_temp_shift_k": 0,
+    "bg_sat_shift": 0
+  },
+  "optics": {
+    "mode": "none",
+    "strength": 0.0,
+    "blades": 8,
+    "blade_curvature": 90.0,
+    "specular_threshold": 0.8,
+    "specular_boost": 0.2,
+    "hotspot_attenuation": 0.24,
+    "anti_halo": true
+  },
+  "detail": {
+    "grain_amount": 28,
+    "clarity": 22,
+    "texture": 14,
+    "sharpen": 28
+  },
+  "regions": {
+    "sky": {
+      "exposure_ev": -0.35,
+      "contrast": 0.2
+    },
+    "skin": {
+      "exposure_ev": 0.12,
+      "smooth": 0.2
+    }
+  }
+}

@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "name": "01-clean-true-light",
+  "scene": {
+    "tags": [
+      "daylight",
+      "clean",
+      "editorial",
+      "portrait"
+    ],
+    "description": "Neutral, clean grade with whiter teeth and gently retouched skin"
+  },
+  "wb": {
+    "strategy": "auto_neutralize",
+    "strength": 0.75,
+    "max_shift_k": 1600,
+    "bias_k": 0,
+    "bias_tint": 0
+  },
+  "tone": {
+    "black_p05_target": 0.05,
+    "mid_p50_target": null,
+    "highlight_p995_ceiling": 0.92,
+    "contrast_feel": "balanced",
+    "preserve_shadow_detail": 0.65,
+    "dehaze_strength": 0.2
+  },
+  "color": {
+    "protect_skin": true,
+    "clean_yellow_whites": 0.45,
+    "vibrance_boost": 20,
+    "saturation_bias": 0,
+    "shadow_split": {
+      "hue": 215,
+      "strength": 0.06,
+      "lum": 0
+    },
+    "highlight_split": {
+      "hue": 40,
+      "strength": 0.06,
+      "lum": 0
+    },
+    "vignette": -4
+  },
+  "separation": {
+    "bg_exposure_ev": 0,
+    "bg_temp_shift_k": 0,
+    "bg_sat_shift": 0
+  },
+  "optics": {
+    "mode": "none",
+    "strength": 0.0,
+    "blades": 8,
+    "blade_curvature": 90.0,
+    "specular_threshold": 0.8,
+    "specular_boost": 0.2,
+    "hotspot_attenuation": 0.24,
+    "anti_halo": true
+  },
+  "detail": {
+    "grain_amount": 0,
+    "clarity": 8,
+    "texture": 5,
+    "sharpen": 16
+  },
+  "regions": {
+    "skin": {
+      "smooth": 0.4,
+      "exclude": "teeth"
+    },
+    "teeth": {
+      "whiten": 0.75,
+      "exposure_ev": 0.1
+    },
+    "eyes": {
+      "sharpen": 0.3,
+      "exposure_ev": 0.1
+    }
+  }
+}

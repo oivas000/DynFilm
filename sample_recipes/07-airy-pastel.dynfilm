@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "name": "07-airy-pastel",
+  "scene": {
+    "tags": [
+      "daylight",
+      "soft",
+      "portrait",
+      "bright"
+    ],
+    "description": "Bright, airy pastel look with soft contrast and light background blur"
+  },
+  "wb": {
+    "strategy": "auto_neutralize",
+    "strength": 0.6,
+    "max_shift_k": 1400,
+    "bias_k": 80,
+    "bias_tint": 5
+  },
+  "tone": {
+    "black_p05_target": 0.09,
+    "mid_p50_target": 0.57,
+    "highlight_p995_ceiling": 0.94,
+    "contrast_feel": "soft",
+    "preserve_shadow_detail": 0.72,
+    "dehaze_strength": 0.05
+  },
+  "color": {
+    "protect_skin": true,
+    "clean_yellow_whites": 0.5,
+    "vibrance_boost": 18,
+    "saturation_bias": -6,
+    "shadow_split": {
+      "hue": 210,
+      "strength": 0.08,
+      "lum": 0
+    },
+    "highlight_split": {
+      "hue": 340,
+      "strength": 0.1,
+      "lum": 0
+    },
+    "vignette": 0
+  },
+  "separation": {
+    "bg_exposure_ev": 0.2,
+    "bg_temp_shift_k": 0,
+    "bg_sat_shift": -0.1
+  },
+  "optics": {
+    "mode": "uniform_bokeh",
+    "strength": 0.45,
+    "blades": 8,
+    "blade_curvature": 90.0,
+    "specular_threshold": 0.8,
+    "specular_boost": 0.2,
+    "hotspot_attenuation": 0.24,
+    "anti_halo": true
+  },
+  "detail": {
+    "grain_amount": 0,
+    "clarity": -6,
+    "texture": 0,
+    "sharpen": 10
+  },
+  "regions": {
+    "skin": {
+      "smooth": 0.45,
+      "exposure_ev": 0.08,
+      "exclude": "teeth"
+    },
+    "teeth": {
+      "whiten": 0.6
+    },
+    "lips": {
+      "hue_shift": -22,
+      "sat_shift": 0.18
+    },
+    "sky": {
+      "exposure_ev": 0.15,
+      "sat_shift": -0.1
+    }
+  }
+}

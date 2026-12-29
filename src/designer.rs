@@ -13,7 +13,7 @@ const RECIPE_GUIDE: &str = include_str!("../dynfilm-recipe.md");
 
 fn design_system_prompt() -> String {
     format!(
-        "You are a colorist designing intent-based photography recipes for `dynfilm`.\n\
+        "You are a colorist designing intent-based photography recipes for `DynFilm`.\n\
 Return ONLY a single JSON object conforming strictly to the provided schema. No prose, no markdown fences.\n\n\
 {RECIPE_GUIDE}"
     )
@@ -21,7 +21,7 @@ Return ONLY a single JSON object conforming strictly to the provided schema. No 
 
 fn refine_system_prompt() -> String {
     format!(
-        "You are a colorist editing an existing `dynfilm` recipe.\n\
+        "You are a colorist editing an existing `DynFilm` recipe.\n\
 Return ONLY a minimal RFC 7396 JSON merge-patch object containing ONLY the fields that change.\n\
 Do not return prose, markdown fences, or unchanged fields.\n\
 Follow every unit, solver, parameter-meaning, and canonical region-key rule below:\n\n\
