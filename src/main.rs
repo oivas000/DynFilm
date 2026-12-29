@@ -440,7 +440,7 @@ fn cmd_apply(
             || needs_face_parse(&collect_needed_regions(&r.regions))
             || collect_needed_regions(&r.regions)
                 .iter()
-                .any(|k| matches!(k.as_str(), "subject" | "background" | "near_bg" | "far_bg"))
+                .any(|k| matches!(k.as_str(), "subject" | "background" | "near_bg" | "far_bg" | "hair"))
     };
     let matting_id = cfg.find_installed_model(ModelSlot::Matting).map(|s| s.id);
     if let Some(mid) = matting_id {

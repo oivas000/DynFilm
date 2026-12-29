@@ -178,7 +178,7 @@ pub(crate) fn resolve_single_mask(
         "mouth" => teeth::mouth_mask(raw),
         "teeth" => teeth::teeth_mask(src_rgb, raw),
         "clothing" => cloth::clothing_mask(raw),
-        "hair" => cloth::hair_mask(raw),
+        "hair" => cloth::hair_mask(src_rgb, matte, raw),
         "hat" => cloth::hat_mask(raw),
         _ => raw.get(key).cloned(),
     }

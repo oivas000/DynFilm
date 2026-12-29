@@ -4,6 +4,7 @@ use crate::analyze::{linear_to_srgb, rgb_luma, srgb_to_linear};
 use crate::composite::F32Image;
 use crate::matte::GrayMap;
 use crate::recipe::RegionRule;
+use crate::regions::cloth::{blend_hair_dye, hair_p90_luma};
 use crate::regions::common::{blend_color_preserve_luma, blur_luma, box_blur_f32, hsv_to_rgb, rgb_to_hsv};
 use crate::regions::eyes::{detect_eye_iris_pixels, eye_p90_luma, sclera_blend_factor};
 use crate::regions::priority_index;
@@ -107,6 +108,12 @@ pub fn apply_region_adjustments(
         } else {
             1.0
         };
+        let is_hair_target = key == "hair" && target_srgb.is_some();
+        let hair_p90 = if is_hair_target {
+            hair_p90_luma(img, &eff_map)
+        } else {
+            0.45
+        };
 
         let inv_w = if w > 1 { 1.0 / (w - 1) as f32 } else { 0.0 };
         let inv_h = if h > 1 { 1.0 / (h - 1) as f32 } else { 0.0 };
@@ -175,13 +182,17 @@ pub fn apply_region_adjustments(
                 let rs = linear_to_srgb(r.clamp(0.0, 1.0));
                 let gs = linear_to_srgb(g.clamp(0.0, 1.0));
                 let bs = linear_to_srgb(b.clamp(0.0, 1.0));
-                if is_eyes_target_fallback {
-                    cb *= sclera_blend_factor(rs, gs, bs, eye_p90);
+                if is_hair_target {
+                    [r, g, b] = blend_hair_dye(rs, gs, bs, [tr, tg, tb], cb, hair_p90);
+                } else {
+                    if is_eyes_target_fallback {
+                        cb *= sclera_blend_factor(rs, gs, bs, eye_p90);
+                    }
+                    let [cr, cg, cb_col] = blend_color_preserve_luma([rs, gs, bs], [tr, tg, tb]);
+                    r = srgb_to_linear(rs * (1.0 - cb) + cr * cb);
+                    g = srgb_to_linear(gs * (1.0 - cb) + cg * cb);
+                    b = srgb_to_linear(bs * (1.0 - cb) + cb_col * cb);
                 }
-                let [cr, cg, cb_col] = blend_color_preserve_luma([rs, gs, bs], [tr, tg, tb]);
-                r = srgb_to_linear(rs * (1.0 - cb) + cr * cb);
-                g = srgb_to_linear(gs * (1.0 - cb) + cg * cb);
-                b = srgb_to_linear(bs * (1.0 - cb) + cb_col * cb);
             }
 
             let base_l = rgb_luma(src[0], src[1], src[2]);
