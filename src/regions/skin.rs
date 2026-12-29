@@ -74,8 +74,8 @@ pub(crate) fn skin_mask(
             } else {
                 1.0
             };
-            let part_keep = 1.0 - smoothstep(0.30, 0.65, part_excl);
-            let sharp_skin = smoothstep(0.18, 0.55, s_prob);
+            let part_keep = 1.0 - smoothstep(0.55, 0.80, part_excl);
+            let sharp_skin = smoothstep(0.14, 0.40, s_prob);
             data[i] = (sharp_skin * cloth_keep * part_keep).clamp(0.0, 1.0);
         }
         Some(GrayMap::new(w, h, data))
@@ -98,14 +98,14 @@ pub(crate) fn face_mask(raw: &BTreeMap<String, GrayMap>) -> Option<GrayMap> {
     Some(GrayMap::new(first.width, first.height, data))
 }
 
-/// Tightens the soft softmax tail so lip color stays strictly inside the lip line
-/// and never bleeds onto adjacent skin, chin, or teeth.
+/// Tightens the soft softmax tail so lip color stays strictly inside the vermilion border
+/// and pairs cleanly with `skin_mask`'s exclusion ramp without leaving a dead-zone halo.
 pub(crate) fn lips_mask(raw: &BTreeMap<String, GrayMap>) -> Option<GrayMap> {
     let raw_lips = raw.get("lips")?;
     let mouth = raw.get("mouth");
     let mut data = vec![0.0f32; raw_lips.data.len()];
     for i in 0..data.len() {
-        let sharp = smoothstep(0.36, 0.72, raw_lips.data[i]);
+        let sharp = smoothstep(0.46, 0.78, raw_lips.data[i]);
         let mouth_cut = mouth
             .map(|mm| 1.0 - smoothstep(0.25, 0.55, mm.data[i]))
             .unwrap_or(1.0);
@@ -342,6 +342,26 @@ mod tests {
             "forearm skin must not be wiped by face_clothing, got {}",
             skin.data[0]
         );
+    }
+
+    #[test]
+    fn skin_and_lips_partition_border_without_dead_zone_gap() {
+        let img = RgbImage::new(3, 1);
+        let mut raw = BTreeMap::new();
+        raw.insert("skin_face".to_string(), GrayMap::new(3, 1, vec![0.54, 0.38, 0.15]));
+        raw.insert("lips".to_string(), GrayMap::new(3, 1, vec![0.46, 0.62, 0.85]));
+        let skin = resolve_single_mask("skin", &img, None, None, &raw).unwrap();
+        let lips = resolve_single_mask("lips", &img, None, None, &raw).unwrap();
+        for i in 0..3 {
+            let combined = 1.0 - (1.0 - skin.data[i]) * (1.0 - lips.data[i]);
+            assert!(
+                combined > 0.74,
+                "border pixel {i} left a dead-zone gap: skin={:.2}, lips={:.2}, combined={:.2}",
+                skin.data[i],
+                lips.data[i],
+                combined
+            );
+        }
     }
 
     #[test]
