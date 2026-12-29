@@ -78,6 +78,15 @@ const FACE_GROUPS: &[(&str, &[usize])] = &[
     ("clothing", &[18]),
 ];
 
+/// Full-body 18-class groupings for `segformer-b2-clothes` (Xenova/segformer_b2_clothes).
+const BODY_GROUPS: &[(&str, &[usize])] = &[
+    ("clothing", &[4, 5, 6, 7, 8, 17]), // Upper-clothes, Skirt, Pants, Dress, Belt, Scarf
+    ("hat", &[1]),
+    ("hair", &[2]),
+    ("face_box", &[11]),                // Face (used to guide tight zoom crop for face-parsing-b5)
+    ("body_skin", &[11, 12, 13, 14, 15]), // Face, Left-leg, Right-leg, Left-arm, Right-arm
+];
+
 const SCENE_NEEDS: &[&str] = &[
     "sky",
     "night_sky",
@@ -98,6 +107,19 @@ const SCENE_NEEDS: &[&str] = &[
     "lights",
 ];
 
+const BODY_NEEDS: &[&str] = &[
+    "clothing",
+    "hat",
+    "hair",
+    "skin",
+    "face",
+    "eyebrows",
+    "eyes",
+    "lips",
+    "mouth",
+    "teeth",
+];
+
 const FACE_NEEDS: &[&str] = &[
     "face",
     "skin",
@@ -107,9 +129,6 @@ const FACE_NEEDS: &[&str] = &[
     "lips",
     "mouth",
     "teeth",
-    "hair",
-    "hat",
-    "clothing",
 ];
 
 pub fn priority_index(key: &str) -> usize {
@@ -146,6 +165,10 @@ pub fn collect_needed_regions(rules: &BTreeMap<String, RegionRule>) -> BTreeSet<
 
 pub fn needs_scene_parse(needed: &BTreeSet<String>) -> bool {
     needed.iter().any(|k| SCENE_NEEDS.contains(&k.as_str()))
+}
+
+pub fn needs_body_parse(needed: &BTreeSet<String>) -> bool {
+    needed.iter().any(|k| BODY_NEEDS.contains(&k.as_str()))
 }
 
 pub fn needs_face_parse(needed: &BTreeSet<String>) -> bool {
@@ -198,12 +221,50 @@ pub fn ensure_scene_parse_cached(
     Ok(())
 }
 
+/// Precomputes and caches full-body clothing/skin/face-box maps via `segformer-b2-clothes`.
+pub fn ensure_body_parse_cached(
+    src_rgb: &RgbImage,
+    src_hash: &str,
+    needed: &BTreeSet<String>,
+    cache: &DiskCache,
+    parser: &mut dyn ParseModel,
+) -> Result<()> {
+    if !needs_body_parse(needed) {
+        return Ok(());
+    }
+    let model_id = parser.id().to_string();
+    let missing: Vec<(&str, &[usize])> = BODY_GROUPS
+        .iter()
+        .copied()
+        .filter(|(k, _)| cache.load_map(src_hash, &format!("body_{k}"), &model_id).is_none())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let work = crate::analyze::downscale_rgb(src_rgb, 1024);
+    let predicted = parser.predict_groups(&work, &missing)?;
+    for (k, map) in predicted {
+        let _ = cache.save_map(
+            src_hash,
+            &format!("body_{k}"),
+            &model_id,
+            map.width,
+            map.height,
+            &map.data,
+        );
+    }
+    Ok(())
+}
+
 /// Precomputes and caches head-crop face-parsing maps for one image (used in single-model batch pass).
+/// When `body_face_box` (from `segformer-b2-clothes`) is available, crops tightly around the actual
+/// face so lips, eyes, brows, and teeth get 4x-8x sharper segmentation.
 pub fn ensure_face_parse_cached(
     src_rgb: &RgbImage,
     src_hash: &str,
     needed: &BTreeSet<String>,
     matte: Option<&GrayMap>,
+    body_face_box: Option<&GrayMap>,
     cache: &DiskCache,
     parser: &mut dyn ParseModel,
 ) -> Result<()> {
@@ -211,7 +272,9 @@ pub fn ensure_face_parse_cached(
         return Ok(());
     }
     let model_id = parser.id().to_string();
-    let cache_key_suffix = if matte.is_some() {
+    let cache_key_suffix = if body_face_box.is_some() {
+        format!("{model_id}_facebox")
+    } else if matte.is_some() {
         format!("{model_id}_crop")
     } else {
         model_id.clone()
@@ -240,7 +303,9 @@ pub fn ensure_face_parse_cached(
     } else {
         orig_h
     };
-    let (x0, y0, cw, ch) = compute_head_crop_box(orig_w, orig_h, matte);
+    let (x0, y0, cw, ch) = body_face_box
+        .and_then(|fb| compute_tight_face_crop_box(orig_w, orig_h, fb))
+        .unwrap_or_else(|| compute_head_crop_box(orig_w, orig_h, matte));
     let crop_rgb = image::imageops::crop_imm(src_rgb, x0, y0, cw, ch).to_image();
     let predicted = parser.predict_groups(&crop_rgb, &missing)?;
     let sx = w as f32 / orig_w.max(1) as f32;
@@ -252,7 +317,6 @@ pub fn ensure_face_parse_cached(
     for (k, crop_map) in predicted {
         let mut proj = vec![0.0f32; w as usize * h as usize];
         let resized = crop_map.resize_bilinear(dcw, dch);
-        // Feather any interior crop boundary smoothly so neck/torso grading never shows a hard horizontal seam.
         let fade_bottom = dy0 + dch < h.saturating_sub(2);
         let fade_top = dy0 > 2;
         let fade_left = dx0 > 2;
@@ -293,6 +357,43 @@ pub fn ensure_face_parse_cached(
     Ok(())
 }
 
+/// Computes a tight square-ish crop around the Face region detected by `segformer-b2-clothes`.
+fn compute_tight_face_crop_box(w: u32, h: u32, face_map: &GrayMap) -> Option<(u32, u32, u32, u32)> {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (face_map.width, face_map.height, 0u32, 0u32);
+    let mut hits = 0usize;
+    for y in 0..face_map.height {
+        let row = y as usize * face_map.width as usize;
+        for x in 0..face_map.width {
+            if face_map.data[row + x as usize] > 0.45 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                hits += 1;
+            }
+        }
+    }
+    if hits < 12 || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    let sx = w as f32 / face_map.width.max(1) as f32;
+    let sy = h as f32 / face_map.height.max(1) as f32;
+    let fx0 = min_x as f32 * sx;
+    let fy0 = min_y as f32 * sy;
+    let fx1 = max_x as f32 * sx;
+    let fy1 = max_y as f32 * sy;
+    let fw = fx1 - fx0;
+    let fh = fy1 - fy0;
+    let pad = fw.max(fh) * 0.45;
+    let x0 = (fx0 - pad).max(0.0) as u32;
+    let y0 = (fy0 - pad * 1.1).max(0.0) as u32;
+    let x1 = (fx1 + pad).min(w as f32) as u32;
+    let y1 = (fy1 + pad * 0.85).min(h as f32) as u32;
+    let cw = x1.saturating_sub(x0).max(64).min(w - x0);
+    let ch = y1.saturating_sub(y0).max(64).min(h - y0);
+    Some((x0, y0, cw, ch))
+}
+
 /// Builds all needed region masks at a compact working resolution (`<= 1024 px` long edge)
 /// from cached semantic/face parse outputs (and/or live parsers if provided), with pure-Rust
 /// fallbacks for missing models or derived regions (`night_sky`, `teeth`, `clouds`, etc.).
@@ -305,6 +406,7 @@ pub fn build_region_masks(
     depth: Option<&GrayMap>,
     cache: &DiskCache,
     scene_parse_id: Option<&str>,
+    body_parse_id: Option<&str>,
     face_parse_id: Option<&str>,
     scene_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
     face_parser: Option<&Arc<Mutex<Box<dyn ParseModel>>>>,
@@ -359,22 +461,45 @@ pub fn build_region_masks(
         }
     }
 
-    // 2. Face / human parsing (load from cache using model ID even when the live session is already dropped)
+    // 1b. Load cached full-body parse maps (clothing, dress, pants, arms, legs, face, hair, hat)
+    let has_body_face_box = if let Some(model_id) = body_parse_id {
+        let mut found_fb = false;
+        for &(k, _) in BODY_GROUPS {
+            let cache_kind = format!("body_{k}");
+            if let Some((cw, ch, data)) = cache.load_map(src_hash, &cache_kind, model_id) {
+                if k == "face_box" {
+                    found_fb = true;
+                }
+                raw.insert(cache_kind, GrayMap::new(cw, ch, data).resize_bilinear(w, h));
+            }
+        }
+        found_fb
+    } else {
+        false
+    };
+
+    // 2. Face / human parsing (prefer tight `_facebox` cache when available, then `_crop`, then full)
     let resolved_face_id = face_parse_id
         .map(str::to_string)
         .or_else(|| face_parser.map(|p| p.lock().unwrap().id().to_string()));
     if needs_face_parse(needed)
         && let Some(model_id) = resolved_face_id
     {
-        let cache_key_suffix = if work_matte.is_some() {
-            format!("{model_id}_crop")
+        let fb_suffix = format!("{model_id}_facebox");
+        let crop_suffix = format!("{model_id}_crop");
+        let cache_key_suffix = if has_body_face_box {
+            fb_suffix.clone()
+        } else if work_matte.is_some() {
+            crop_suffix.clone()
         } else {
             model_id.clone()
         };
         let mut missing = Vec::new();
         for &(k, ids) in FACE_GROUPS {
             let cache_kind = format!("face_{k}");
-            if let Some((cw, ch, data)) = cache.load_map(src_hash, &cache_kind, &cache_key_suffix) {
+            if let Some((cw, ch, data)) = cache.load_map(src_hash, &cache_kind, &fb_suffix) {
+                raw.insert(k.to_string(), GrayMap::new(cw, ch, data).resize_bilinear(w, h));
+            } else if let Some((cw, ch, data)) = cache.load_map(src_hash, &cache_kind, &crop_suffix) {
                 raw.insert(k.to_string(), GrayMap::new(cw, ch, data).resize_bilinear(w, h));
             } else if let Some((cw, ch, data)) = cache.load_map(src_hash, &cache_kind, &model_id) {
                 raw.insert(k.to_string(), GrayMap::new(cw, ch, data).resize_bilinear(w, h));
@@ -592,32 +717,53 @@ fn resolve_single_mask(
             Some(GrayMap::new(w, h, data))
         }
         "skin" => {
-            if let Some(sf) = raw.get("skin_face") {
-                let mut data = sf.data.clone();
-                if let Some(nk) = raw.get("neck") {
-                    for (d, &nv) in data.iter_mut().zip(nk.data.iter()) {
-                        *d = (*d).max(nv).clamp(0.0, 1.0);
+            // Prefer true semantic full-body skin (`segformer-b2-clothes` face + arms + legs)
+            // combined with fine `face-parsing-b5` face/ears/neck, cleanly excluding clothes/hair/lips/eyes/mouth.
+            let body_skin = raw.get("body_body_skin");
+            let face_skin = raw.get("skin_face");
+            if body_skin.is_some() || face_skin.is_some() {
+                let mut data = vec![0.0f32; n];
+                if let Some(bs) = body_skin {
+                    for (d, &v) in data.iter_mut().zip(bs.data.iter()) {
+                        *d = (*d).max(v);
                     }
                 }
-                // `face-parsing-b5` only segments face/ears/neck, NOT arms/hands/shoulders.
-                // Union with YCbCr skin detection inside the subject (excluding clothing, hair,
-                // lips, and teeth) so exposed arms/hands grade consistently with the face.
-                if let Some(m) = matte {
-                    let body_skin = heuristic_skin_mask(src_rgb, Some(m));
-                    for i in 0..n {
-                        let non_skin_part = [
-                            raw.get("clothing"),
-                            raw.get("hair"),
-                            raw.get("lips"),
-                            raw.get("mouth"),
-                            raw.get("hat"),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .fold(0.0f32, |acc, pm| acc.max(pm.data[i]));
-                        let extra = body_skin.data[i] * (1.0 - non_skin_part).clamp(0.0, 1.0);
-                        data[i] = data[i].max(extra).clamp(0.0, 1.0);
+                if let Some(sf) = face_skin {
+                    for (d, &v) in data.iter_mut().zip(sf.data.iter()) {
+                        *d = (*d).max(v);
                     }
+                }
+                if let Some(nk) = raw.get("neck") {
+                    for (d, &nv) in data.iter_mut().zip(nk.data.iter()) {
+                        *d = (*d).max(nv);
+                    }
+                }
+                // Only fall back to YCbCr arm/hand heuristic when body_skin is missing.
+                if body_skin.is_none()
+                    && let Some(m) = matte
+                {
+                    let extra_skin = heuristic_skin_mask(src_rgb, Some(m));
+                    for i in 0..n {
+                        data[i] = data[i].max(extra_skin.data[i]);
+                    }
+                }
+                for i in 0..n {
+                    let excl = [
+                        raw.get("body_clothing"),
+                        raw.get("clothing"),
+                        raw.get("body_hair"),
+                        raw.get("hair"),
+                        raw.get("lips"),
+                        raw.get("mouth"),
+                        raw.get("eyebrows"),
+                        raw.get("eyes"),
+                        raw.get("body_hat"),
+                        raw.get("hat"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .fold(0.0f32, |acc, pm| acc.max(pm.data[i]));
+                    data[i] = (data[i] * (1.0 - smoothstep(0.30, 0.65, excl))).clamp(0.0, 1.0);
                 }
                 Some(GrayMap::new(w, h, data))
             } else {
@@ -637,12 +783,36 @@ fn resolve_single_mask(
                 }
                 Some(GrayMap::new(w, h, data))
             } else {
-                None
+                raw.get("body_face_box").cloned()
             }
         }
-        "neck" | "eyebrows" | "eyes" | "lips" | "mouth" | "hair" | "hat" | "clothing" => {
-            raw.get(key).cloned()
+        "clothing" => raw.get("body_clothing").cloned().or_else(|| raw.get("clothing").cloned()),
+        "hair" => combine_max_opt(raw.get("body_hair"), raw.get("hair")),
+        "hat" => combine_max_opt(raw.get("body_hat"), raw.get("hat")),
+        "lips" => {
+            // Tighten the soft softmax logit tail so lip color stays strictly inside the lip line
+            // and never bleeds onto adjacent skin, chin, or teeth.
+            let raw_lips = raw.get("lips")?;
+            let mouth = raw.get("mouth");
+            let mut data = vec![0.0f32; n];
+            for i in 0..n {
+                let sharp = smoothstep(0.36, 0.72, raw_lips.data[i]);
+                let mouth_cut = mouth
+                    .map(|mm| 1.0 - smoothstep(0.25, 0.55, mm.data[i]))
+                    .unwrap_or(1.0);
+                data[i] = (sharp * mouth_cut).clamp(0.0, 1.0);
+            }
+            Some(GrayMap::new(w, h, data))
         }
+        "eyes" => raw.get("eyes").map(|m| {
+            let data = m.data.iter().map(|&v| smoothstep(0.28, 0.65, v)).collect();
+            GrayMap::new(w, h, data)
+        }),
+        "eyebrows" => raw.get("eyebrows").map(|m| {
+            let data = m.data.iter().map(|&v| smoothstep(0.28, 0.65, v)).collect();
+            GrayMap::new(w, h, data)
+        }),
+        "neck" | "mouth" => raw.get(key).cloned(),
         "teeth" => {
             // Intersect semantic inner-mouth mask with bright non-red pixel check.
             // Using g/r handles both daylight teeth and yellow/tungsten-lit teeth while
@@ -666,6 +836,22 @@ fn resolve_single_mask(
             Some(GrayMap::new(w, h, data))
         }
         _ => raw.get(key).cloned(),
+    }
+}
+
+fn combine_max_opt(a: Option<&GrayMap>, b: Option<&GrayMap>) -> Option<GrayMap> {
+    match (a, b) {
+        (Some(ma), Some(mb)) => {
+            let data = ma
+                .data
+                .iter()
+                .zip(mb.data.iter())
+                .map(|(&x, &y)| x.max(y).clamp(0.0, 1.0))
+                .collect();
+            Some(GrayMap::new(ma.width, ma.height, data))
+        }
+        (Some(m), None) | (None, Some(m)) => Some(m.clone()),
+        (None, None) => None,
     }
 }
 
@@ -1186,6 +1372,18 @@ mod tests {
         let l1_after = rgb_luma(img.data[1][0], img.data[1][1], img.data[1][2]);
         assert!((l0_after - l0_before).abs() < 0.08);
         assert!((l1_after - l1_before).abs() < 0.08);
+    }
+
+    #[test]
+    fn lips_mask_trims_soft_tail_and_excludes_mouth_cavity() {
+        let img = RgbImage::new(3, 1);
+        let mut raw = BTreeMap::new();
+        raw.insert("lips".to_string(), GrayMap::new(3, 1, vec![0.25, 0.85, 0.85]));
+        raw.insert("mouth".to_string(), GrayMap::new(3, 1, vec![0.0, 0.0, 0.70]));
+        let m = resolve_single_mask("lips", &img, None, None, &raw).unwrap();
+        assert_eq!(m.data[0], 0.0, "soft logit tail should be trimmed");
+        assert!(m.data[1] > 0.9, "confident lip center should stay strong");
+        assert_eq!(m.data[2], 0.0, "inner mouth should be excluded from lips");
     }
 
     #[test]

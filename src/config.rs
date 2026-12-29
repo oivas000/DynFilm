@@ -14,6 +14,7 @@ pub enum ModelSlot {
     Depth,
     Scene,
     SceneParse,
+    BodyParse,
     FaceParse,
 }
 
@@ -24,6 +25,7 @@ impl ModelSlot {
             ModelSlot::Depth => "depth",
             ModelSlot::Scene => "scene",
             ModelSlot::SceneParse => "scene-parse",
+            ModelSlot::BodyParse => "body-parse",
             ModelSlot::FaceParse => "face-parse",
         }
     }
@@ -177,6 +179,32 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         recommended: false,
     },
     ModelSpec {
+        id: "birefnet-portrait",
+        slot: ModelSlot::Matting,
+        filename: "birefnet-portrait.onnx",
+        license: "MIT",
+        input_size: 1024,
+        description: "BiRefNet portrait-specialized subject matting alternative",
+        download_url: Some(
+            "https://huggingface.co/onnx-community/BiRefNet-portrait-ONNX/resolve/main/onnx/model.onnx",
+        ),
+        sha256: None,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "segformer-b2-clothes",
+        slot: ModelSlot::BodyParse,
+        filename: "segformer-b2-clothes.onnx",
+        license: "MIT",
+        input_size: 512,
+        description: "SegFormer-B2 full-body clothes/body parser (clothing, dress, pants, arms, legs, face, hair, bag)",
+        download_url: Some(
+            "https://huggingface.co/Xenova/segformer_b2_clothes/resolve/main/onnx/model.onnx",
+        ),
+        sha256: Some("12aee5578c95cd43706062d9a37e7359b320c147c92c437681c730a580716ef4"),
+        recommended: true,
+    },
+    ModelSpec {
         id: "face-parsing-b5",
         slot: ModelSlot::FaceParse,
         filename: "face-parsing-b5.onnx",
@@ -294,6 +322,7 @@ mod tests {
         assert!(MODEL_REGISTRY.iter().any(|m| m.slot == ModelSlot::Depth));
         assert!(MODEL_REGISTRY.iter().any(|m| m.slot == ModelSlot::Scene));
         assert!(MODEL_REGISTRY.iter().any(|m| m.slot == ModelSlot::SceneParse));
+        assert!(MODEL_REGISTRY.iter().any(|m| m.slot == ModelSlot::BodyParse));
         assert!(MODEL_REGISTRY.iter().any(|m| m.slot == ModelSlot::FaceParse));
     }
 

@@ -80,6 +80,17 @@ pub fn load_scene_parse_model(
     build_onnx_parse(spec, &path, budget).map(Some)
 }
 
+pub fn load_body_parse_model(
+    cfg: &AppConfig,
+    budget: &ResourceBudget,
+) -> Result<Option<Box<dyn ParseModel>>> {
+    let Some(spec) = cfg.find_installed_model(ModelSlot::BodyParse) else {
+        return Ok(None);
+    };
+    let path = cfg.model_path(spec);
+    build_onnx_parse(spec, &path, budget).map(Some)
+}
+
 pub fn load_face_parse_model(
     cfg: &AppConfig,
     budget: &ResourceBudget,

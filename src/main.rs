@@ -15,14 +15,16 @@ use dynfilm::matte::{
     GrayMap, build_anti_halo_plate, cleanup_matte_morphology, guided_filter_color,
 };
 use dynfilm::perceive::{
-    fetch_model, load_depth_model, load_face_parse_model, load_matting_model, load_scene_model,
-    load_scene_parse_model, print_model_status, verify_models,
+    fetch_model, load_body_parse_model, load_depth_model, load_face_parse_model,
+    load_matting_model, load_scene_model, load_scene_parse_model, print_model_status,
+    verify_models,
 };
 use dynfilm::qa::{collect_warnings, write_debug_contact_sheet};
 use dynfilm::recipe::Recipe;
 use dynfilm::regions::{
-    apply_region_adjustments, build_region_masks, collect_needed_regions, ensure_face_parse_cached,
-    ensure_scene_parse_cached, needs_face_parse, needs_scene_parse, print_supported_regions,
+    apply_region_adjustments, build_region_masks, collect_needed_regions,
+    ensure_body_parse_cached, ensure_face_parse_cached, ensure_scene_parse_cached,
+    needs_body_parse, needs_face_parse, needs_scene_parse, print_supported_regions,
 };
 use dynfilm::resources::ResourceBudget;
 use dynfilm::solver::{DepthStats, MatteStats, ResolvedPlan, solve};
@@ -506,7 +508,27 @@ fn cmd_apply(
         }
     }
 
-    // Pass 4: Face/part parsing model ONLY (drops session before rendering!).
+    // Pass 3b: Full-body clothes/skin/face-box parser ONLY (`segformer-b2-clothes`).
+    let body_parse_id = cfg.find_installed_model(ModelSlot::BodyParse).map(|s| s.id);
+    let need_body_jobs: Vec<usize> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, j)| needs_body_parse(&collect_needed_regions(&j.recipe.regions)))
+        .map(|(i, _)| i)
+        .collect();
+    if !need_body_jobs.is_empty() {
+        let b = ResourceBudget::detect();
+        if let Some(mut parser) = load_body_parse_model(cfg, &b)? {
+            for idx in need_body_jobs {
+                let j = &jobs[idx];
+                let needed = collect_needed_regions(&j.recipe.regions);
+                let rgb = load_oriented_rgb(&j.src)?;
+                ensure_body_parse_cached(&rgb, &j.hash, &needed, &cache, parser.as_mut())?;
+            }
+        }
+    }
+
+    // Pass 4: Tight-crop face/part parsing model ONLY (drops session before rendering!).
     let need_face_jobs: Vec<usize> = jobs
         .iter()
         .enumerate()
@@ -523,7 +545,18 @@ fn cmd_apply(
                 let matte = matting_id
                     .and_then(|mid| cache.load_map(&j.hash, "matte", mid))
                     .map(|(w, h, d)| GrayMap::new(w, h, d));
-                ensure_face_parse_cached(&rgb, &j.hash, &needed, matte.as_ref(), &cache, parser.as_mut())?;
+                let body_face_box = body_parse_id
+                    .and_then(|bid| cache.load_map(&j.hash, "body_face_box", bid))
+                    .map(|(w, h, d)| GrayMap::new(w, h, d));
+                ensure_face_parse_cached(
+                    &rgb,
+                    &j.hash,
+                    &needed,
+                    matte.as_ref(),
+                    body_face_box.as_ref(),
+                    &cache,
+                    parser.as_mut(),
+                )?;
             }
         }
     }
@@ -546,6 +579,7 @@ fn cmd_apply(
             matting_id,
             depth_id,
             scene_parse_id,
+            body_parse_id,
             face_parse_id,
             save_grade,
             debug,
@@ -578,6 +612,7 @@ fn render_cached_job(
     matting_id: Option<&str>,
     depth_id: Option<&str>,
     scene_parse_id: Option<&str>,
+    body_parse_id: Option<&str>,
     face_parse_id: Option<&str>,
     save_grade: bool,
     debug: bool,
@@ -701,6 +736,7 @@ fn render_cached_job(
             depth_map.as_ref(),
             cache,
             scene_parse_id,
+            body_parse_id,
             face_parse_id,
             None,
             None,
