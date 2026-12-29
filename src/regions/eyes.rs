@@ -174,6 +174,7 @@ pub(crate) fn detect_eye_iris_pixels(img: &F32Image, eye_mask: &GrayMap) -> Vec<
         let mut l_s = vec![0.0f32; dw * dh];
         let mut s_s = vec![0.0f32; dw * dh];
         let mut p_s = vec![0.0f32; dw * dh];
+        let mut rb_s = vec![0.0f32; dw * dh];
         let mut core_lumas = Vec::new();
         for dy in 0..dh {
             let fy = (dy as f32 / (dh - 1).max(1) as f32) * (rh - 1) as f32;
@@ -193,6 +194,7 @@ pub(crate) fn detect_eye_iris_pixels(img: &F32Image, eye_mask: &GrayMap) -> Vec<
                 l_s[idx] = l;
                 s_s[idx] = sat;
                 p_s[idx] = pv;
+                rb_s[idx] = rs - bs;
                 if pv > 0.30 {
                     core_lumas.push(l);
                 }
@@ -205,11 +207,15 @@ pub(crate) fn detect_eye_iris_pixels(img: &F32Image, eye_mask: &GrayMap) -> Vec<
         let p90 = core_lumas[(core_lumas.len() * 9) / 10].max(0.25);
 
         let mut sclera_s = vec![0.0f32; dw * dh];
+        let mut skin_s = vec![0.0f32; dw * dh];
         for i in 0..dw * dh {
             // Allow wider saturation on sclera because global/subject grading may already have
             // warmed eye whites before the `eyes` rule runs.
             sclera_s[i] = smoothstep(0.42 * p90, 0.78 * p90, l_s[i])
                 * (1.0 - smoothstep(0.38, 0.68, s_s[i]));
+            // Warm eyelid / tear-duct / corner skin (kept gentler than warm hazel irises).
+            skin_s[i] = smoothstep(0.16, 0.30, rb_s[i])
+                * smoothstep(0.30 * p90, 0.62 * p90, l_s[i]);
         }
 
         let (mut mx0, mut mx1, mut my0, mut my1) = (dw, 0usize, dh, 0usize);
@@ -232,7 +238,7 @@ pub(crate) fn detect_eye_iris_pixels(img: &F32Image, eye_mask: &GrayMap) -> Vec<
         let r_max = ((dw as f32 * 0.24).min(dh as f32 * 0.42)).max(r_min + 2.0);
         let cx_lo = (mx0 as f32 + ew * 0.10).round().max(2.0) as usize;
         let cx_hi = ((mx1 as f32 - ew * 0.10).round() as usize).min(dw.saturating_sub(3));
-        let cy_lo = (my0 as f32 + eh * 0.15).round().max(2.0) as usize;
+        let cy_lo = (my0 as f32 + eh * 0.22).round().max(2.0) as usize;
         let cy_hi = ((my1 as f32 - eh * 0.05).round() as usize).min(dh.saturating_sub(3));
         if cx_hi < cx_lo || cy_hi < cy_lo {
             continue;
@@ -250,16 +256,22 @@ pub(crate) fn detect_eye_iris_pixels(img: &F32Image, eye_mask: &GrayMap) -> Vec<
                     let cfx = cx as f32;
                     let mut inner_l = 0.0f32;
                     let mut inner_p = 0.0f32;
+                    let mut inner_sc = 0.0f32;
+                    let mut inner_sk = 0.0f32;
                     for &(gx, gy) in &grid_pts {
                         let px = (cfx + gx * rad).round().clamp(0.0, (dw - 1) as f32) as usize;
                         let py = (cfy + gy * rad).round().clamp(0.0, (dh - 1) as f32) as usize;
                         let idx = py * dw + px;
                         inner_l += l_s[idx];
                         inner_p += p_s[idx];
+                        inner_sc += sclera_s[idx];
+                        inner_sk += skin_s[idx];
                     }
                     let inv_g = 1.0 / grid_pts.len() as f32;
                     inner_l *= inv_g;
                     inner_p *= inv_g;
+                    inner_sc *= inv_g;
+                    inner_sk *= inv_g;
                     if inner_p < 0.30 {
                         continue;
                     }
@@ -290,15 +302,19 @@ pub(crate) fn detect_eye_iris_pixels(img: &F32Image, eye_mask: &GrayMap) -> Vec<
                     };
                     let (gr, scr, scir, lor) = arc_stats(&angles_right);
                     let (gl, scl, scil, lol) = arc_stats(&angles_left);
-                    let grad_score = 0.60 * gl.min(gr) + 0.40 * (gl + gr) * 0.5;
-                    let sclera_score = 0.65 * scl.min(scr) + 0.35 * (scl + scr) * 0.5;
+                    // Balance bilateral `min` (anchors centered eyes against dark upper lashes)
+                    // with average (prevents side-gaze eyes from sliding into a dark corner).
+                    let grad_score = 0.58 * gl.min(gr) + 0.42 * (gl + gr) * 0.5;
+                    let sclera_score = 0.58 * scl.min(scr) + 0.42 * (scl + scr) * 0.5;
                     let inner_sclera_pen = 0.5 * (scil + scir);
                     let outer_l = 0.5 * (lol + lor);
                     let score = grad_score * 1.5
-                        + sclera_score * 1.6
-                        + (outer_l - inner_l) * 1.3
+                        + sclera_score * 1.65
+                        + (outer_l - inner_l) * 1.25
                         - inner_sclera_pen * 1.4
-                        + inner_p * 0.20;
+                        - inner_sc * 0.65
+                        - inner_sk * 0.75
+                        + inner_p * 0.22;
                     if score > best_score {
                         best_score = score;
                         best = Some((cfx / scale, cfy / scale, rad / scale));
@@ -314,8 +330,9 @@ pub(crate) fn detect_eye_iris_pixels(img: &F32Image, eye_mask: &GrayMap) -> Vec<
             continue;
         };
 
-        // 3. Emit crisp feathered iris pixels kept strictly inside the dark limbal ring so
-        // bright sclera pixels never pick up a glowing blue halo beneath or around the iris.
+        // 3. Emit crisp feathered iris pixels clipped strictly to the open-eye aperture and
+        // inside the dark limbal ring so eyelashes, eyelids, eye corners, and white sclera
+        // never pick up iris color (even on side-gaze eyes).
         let p90_f = p90;
         let rx0 = (cx - rad * 0.98).floor().max(0.0) as usize;
         let rx1 = ((cx + rad * 0.98).ceil() as usize).min(rw);
@@ -330,6 +347,11 @@ pub(crate) fn detect_eye_iris_pixels(img: &F32Image, eye_mask: &GrayMap) -> Vec<
                 if circle < 1e-4 {
                     continue;
                 }
+                let pv = roi_p[ry * rw + rx];
+                let open_eye = smoothstep(0.18, 0.44, pv);
+                if open_eye < 1e-4 {
+                    continue;
+                }
                 let img_idx = (y0 + ry) * w + (x0 + rx);
                 let c = img.data[img_idx];
                 let rs = linear_to_srgb(c[0]);
@@ -339,21 +361,25 @@ pub(crate) fn detect_eye_iris_pixels(img: &F32Image, eye_mask: &GrayMap) -> Vec<
                 let maxc = rs.max(gs).max(bs);
                 let sat = if maxc > 1e-4 { (maxc - rs.min(gs).min(bs)) / maxc } else { 0.0 };
                 let rim_w = smoothstep(rad * 0.62, rad * 0.88, dist);
-                let bright_sclera = smoothstep(0.60 * p90_f, 0.88 * p90_f, luma)
+                let bright_sclera = smoothstep(0.56 * p90_f, 0.80 * p90_f, luma)
                     * (1.0 - smoothstep(0.24, 0.42, sat));
                 let rim_sclera = rim_w
                     * smoothstep(0.36 * p90_f, 0.62 * p90_f, luma)
                     * (1.0 - smoothstep(0.35, 0.62, sat));
-                let warm_lid = smoothstep(0.06, 0.16, rs - bs)
-                    * smoothstep(0.25 * p90_f, 0.55 * p90_f, luma)
-                    * (1.0 - smoothstep(-0.30 * rad, -0.05 * rad, dy));
-                let lower_rim_sclera = smoothstep(rad * 0.52, rad * 0.78, dy)
-                    * smoothstep(0.30 * p90_f, 0.52 * p90_f, luma);
+                let warm_skin = smoothstep(0.18, 0.30, rs - bs)
+                    * smoothstep(0.28 * p90_f, 0.55 * p90_f, luma);
+                let lower_rim_sclera = smoothstep(rad * 0.56, rad * 0.84, dy)
+                    * smoothstep(0.34 * p90_f, 0.56 * p90_f, luma);
+                let upper_lash = smoothstep(-rad * 0.42, -rad * 0.82, dy)
+                    * (1.0 - smoothstep(0.08 * p90_f, 0.18 * p90_f, luma))
+                    * (1.0 - smoothstep(0.65, 0.90, pv));
                 let alpha = (circle
+                    * open_eye
                     * (1.0 - bright_sclera)
                     * (1.0 - rim_sclera)
-                    * (1.0 - warm_lid)
-                    * (1.0 - lower_rim_sclera))
+                    * (1.0 - warm_skin)
+                    * (1.0 - lower_rim_sclera)
+                    * (1.0 - upper_lash))
                     .clamp(0.0, 1.0);
                 if alpha >= 1e-4 {
                     out.push((img_idx, alpha));
@@ -404,5 +430,49 @@ mod tests {
         let sr = linear_to_srgb(img.data[2][0]);
         let sb = linear_to_srgb(img.data[2][2]);
         assert!((sb - sr).abs() < 0.08, "sclera must stay white, got r={sr:.3}, b={sb:.3}");
+    }
+
+    #[test]
+    fn side_gaze_iris_fitter_clips_strictly_to_open_eye_mask() {
+        // Synthetic 64x36 side-gaze eye: white sclera on left, dark iris near right edge,
+        // dark eyelid/corner skin immediately right of the eye mask (outside open eye).
+        let (w, h) = (64usize, 36usize);
+        let sclera = [srgb_to_linear(0.85), srgb_to_linear(0.83), srgb_to_linear(0.82)];
+        let iris = [srgb_to_linear(0.18), srgb_to_linear(0.14), srgb_to_linear(0.10)];
+        let lid_skin = [srgb_to_linear(0.55), srgb_to_linear(0.38), srgb_to_linear(0.28)];
+        let dark_corner = [srgb_to_linear(0.16), srgb_to_linear(0.10), srgb_to_linear(0.08)];
+
+        let mut data = vec![lid_skin; w * h];
+        let mut mask = vec![0.0f32; w * h];
+        let (cx, cy, rx, ry) = (32.0f32, 18.0f32, 18.0f32, 9.0f32);
+        let (icx, icy, ir) = (40.0f32, 18.0f32, 7.5f32);
+        for y in 0..h {
+            for x in 0..w {
+                let ex = (x as f32 - cx) / rx;
+                let ey = (y as f32 - cy) / ry;
+                let in_eye = ex * ex + ey * ey <= 1.0;
+                let id = ((x as f32 - icx).powi(2) + (y as f32 - icy).powi(2)).sqrt();
+                let idx = y * w + x;
+                if in_eye {
+                    mask[idx] = 1.0;
+                    data[idx] = if id <= ir { iris } else { sclera };
+                } else if id <= ir + 3.0 {
+                    // Dark corner/eyelash pixels just outside open eye aperture.
+                    data[idx] = dark_corner;
+                }
+            }
+        }
+        let img = F32Image { width: w as u32, height: h as u32, data };
+        let eye_mask = GrayMap::new(w as u32, h as u32, mask.clone());
+        let pixels = detect_eye_iris_pixels(&img, &eye_mask);
+        assert!(!pixels.is_empty(), "should detect side-gaze iris pixels");
+        for (idx, alpha) in pixels {
+            assert!(
+                mask[idx] > 0.18,
+                "emitted pixel at ({}, {}) with alpha={alpha:.3} leaked outside open eye mask",
+                idx % w,
+                idx / w
+            );
+        }
     }
 }
