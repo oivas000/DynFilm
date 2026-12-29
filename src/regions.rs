@@ -1522,18 +1522,19 @@ fn detect_eye_iris_pixels(img: &F32Image, eye_mask: &GrayMap) -> Vec<(usize, f32
             continue;
         };
 
-        // 3. Emit crisp feathered iris pixels clipped cleanly against bright sclera and warm eyelids.
+        // 3. Emit crisp feathered iris pixels kept strictly inside the dark limbal ring so
+        // bright sclera pixels never pick up a glowing blue halo beneath or around the iris.
         let p90_f = p90;
-        let rx0 = (cx - rad * 1.08).floor().max(0.0) as usize;
-        let rx1 = ((cx + rad * 1.08).ceil() as usize).min(rw);
-        let ry0 = (cy - rad * 1.08).floor().max(0.0) as usize;
-        let ry1 = ((cy + rad * 1.08).ceil() as usize).min(rh);
+        let rx0 = (cx - rad * 0.98).floor().max(0.0) as usize;
+        let rx1 = ((cx + rad * 0.98).ceil() as usize).min(rw);
+        let ry0 = (cy - rad * 0.98).floor().max(0.0) as usize;
+        let ry1 = ((cy + rad * 0.98).ceil() as usize).min(rh);
         for ry in ry0..ry1 {
             let dy = ry as f32 - cy;
             for rx in rx0..rx1 {
                 let dx = rx as f32 - cx;
                 let dist = (dx * dx + dy * dy).sqrt();
-                let circle = 1.0 - smoothstep(rad * 0.84, rad * 1.04, dist);
+                let circle = 1.0 - smoothstep(rad * 0.78, rad * 0.94, dist);
                 if circle < 1e-4 {
                     continue;
                 }
@@ -1545,12 +1546,24 @@ fn detect_eye_iris_pixels(img: &F32Image, eye_mask: &GrayMap) -> Vec<(usize, f32
                 let luma = rgb_luma(rs, gs, bs);
                 let maxc = rs.max(gs).max(bs);
                 let sat = if maxc > 1e-4 { (maxc - rs.min(gs).min(bs)) / maxc } else { 0.0 };
+                // Inner catchlights stay safe; at the outer rim, cut off any brightening toward sclera.
+                let rim_w = smoothstep(rad * 0.62, rad * 0.88, dist);
                 let bright_sclera = smoothstep(0.60 * p90_f, 0.88 * p90_f, luma)
                     * (1.0 - smoothstep(0.24, 0.42, sat));
+                let rim_sclera = rim_w
+                    * smoothstep(0.36 * p90_f, 0.62 * p90_f, luma)
+                    * (1.0 - smoothstep(0.35, 0.62, sat));
                 let warm_lid = smoothstep(0.06, 0.16, rs - bs)
                     * smoothstep(0.25 * p90_f, 0.55 * p90_f, luma)
                     * (1.0 - smoothstep(-0.30 * rad, -0.05 * rad, dy));
-                let alpha = (circle * (1.0 - bright_sclera) * (1.0 - warm_lid)).clamp(0.0, 1.0);
+                let lower_rim_sclera = smoothstep(rad * 0.52, rad * 0.78, dy)
+                    * smoothstep(0.30 * p90_f, 0.52 * p90_f, luma);
+                let alpha = (circle
+                    * (1.0 - bright_sclera)
+                    * (1.0 - rim_sclera)
+                    * (1.0 - warm_lid)
+                    * (1.0 - lower_rim_sclera))
+                    .clamp(0.0, 1.0);
                 if alpha >= 1e-4 {
                     out.push((img_idx, alpha));
                 }
