@@ -747,10 +747,13 @@ fn resolve_single_mask(
                         data[i] = data[i].max(extra_skin.data[i]);
                     }
                 }
+                // Prefer full-body `body_clothing` over `face_clothing` (`face-parsing-b5`
+                // falsely labels forearms/hands inside its crop box as clothing).
+                let cloth_map = raw.get("body_clothing").or_else(|| raw.get("clothing"));
+                let use_margin_cloth = raw.get("body_clothing").is_some();
                 for i in 0..n {
-                    let excl = [
-                        raw.get("body_clothing"),
-                        raw.get("clothing"),
+                    let s_prob = data[i];
+                    let part_excl = [
                         raw.get("body_hair"),
                         raw.get("hair"),
                         raw.get("lips"),
@@ -763,7 +766,23 @@ fn resolve_single_mask(
                     .into_iter()
                     .flatten()
                     .fold(0.0f32, |acc, pm| acc.max(pm.data[i]));
-                    data[i] = (data[i] * (1.0 - smoothstep(0.30, 0.65, excl))).clamp(0.0, 1.0);
+
+                    // When `body_clothing` and `body_body_skin` come from the same full-body parser,
+                    // let them compete by probability margin so soft sleeve/cuff halos never suppress
+                    // confident skin pixels (e.g. skin=0.66, cloth=0.29 stays 100% skin).
+                    let cloth_keep = if let Some(cm) = cloth_map {
+                        let cp = cm.data[i];
+                        if use_margin_cloth {
+                            smoothstep(-0.10, 0.10, s_prob - cp)
+                        } else {
+                            1.0 - smoothstep(0.30, 0.65, cp)
+                        }
+                    } else {
+                        1.0
+                    };
+                    let part_keep = 1.0 - smoothstep(0.30, 0.65, part_excl);
+                    let sharp_skin = smoothstep(0.18, 0.55, s_prob);
+                    data[i] = (sharp_skin * cloth_keep * part_keep).clamp(0.0, 1.0);
                 }
                 Some(GrayMap::new(w, h, data))
             } else {
@@ -786,7 +805,33 @@ fn resolve_single_mask(
                 raw.get("body_face_box").cloned()
             }
         }
-        "clothing" => raw.get("body_clothing").cloned().or_else(|| raw.get("clothing").cloned()),
+        "clothing" => {
+            let base_cloth = raw.get("body_clothing").or_else(|| raw.get("clothing"))?;
+            let body_skin = raw.get("body_body_skin");
+            let face_skin = raw.get("skin_face");
+            let neck = raw.get("neck");
+            if body_skin.is_some() || face_skin.is_some() || neck.is_some() {
+                let mut data = vec![0.0f32; n];
+                for i in 0..n {
+                    let cp = base_cloth.data[i];
+                    let sp = [body_skin, face_skin, neck]
+                        .into_iter()
+                        .flatten()
+                        .fold(0.0f32, |acc, sm| acc.max(sm.data[i]));
+                    // Suppress soft clothing tails where skin is competitive or dominant so
+                    // garment saturation edits do not bleed onto adjacent wrists, hands, or neck.
+                    let skin_cut = if sp > 0.12 {
+                        smoothstep(-0.10, 0.10, cp - sp)
+                    } else {
+                        1.0
+                    };
+                    data[i] = (cp * skin_cut).clamp(0.0, 1.0);
+                }
+                Some(GrayMap::new(w, h, data))
+            } else {
+                Some(base_cloth.clone())
+            }
+        }
         "hair" => combine_max_opt(raw.get("body_hair"), raw.get("hair")),
         "hat" => combine_max_opt(raw.get("body_hat"), raw.get("hat")),
         "lips" => {
@@ -1391,5 +1436,29 @@ mod tests {
         assert!(priority_index("sky") < priority_index("subject"));
         assert!(priority_index("subject") < priority_index("skin"));
         assert!(priority_index("skin") < priority_index("teeth"));
+    }
+
+    #[test]
+    fn skin_ignores_face_clothing_when_body_clothing_exists() {
+        let img = RgbImage::new(1, 1);
+        let mut raw = BTreeMap::new();
+        raw.insert("body_body_skin".to_string(), GrayMap::new(1, 1, vec![0.99]));
+        raw.insert("body_clothing".to_string(), GrayMap::new(1, 1, vec![0.002]));
+        // face-parsing-b5 false positive on a forearm inside the head crop
+        raw.insert("clothing".to_string(), GrayMap::new(1, 1, vec![0.91]));
+        let skin = resolve_single_mask("skin", &img, None, None, &raw).unwrap();
+        assert!(skin.data[0] > 0.95, "forearm skin must not be wiped by face_clothing, got {}", skin.data[0]);
+    }
+
+    #[test]
+    fn skin_and_clothing_compete_by_margin_at_soft_boundaries() {
+        let img = RgbImage::new(2, 1);
+        let mut raw = BTreeMap::new();
+        raw.insert("body_body_skin".to_string(), GrayMap::new(2, 1, vec![0.66, 0.15]));
+        raw.insert("body_clothing".to_string(), GrayMap::new(2, 1, vec![0.29, 0.85]));
+        let skin = resolve_single_mask("skin", &img, None, None, &raw).unwrap();
+        let cloth = resolve_single_mask("clothing", &img, None, None, &raw).unwrap();
+        assert!(skin.data[0] > 0.95 && cloth.data[0] < 0.05, "skin-dominant edge should stay skin: s={}, c={}", skin.data[0], cloth.data[0]);
+        assert!(skin.data[1] < 0.05 && cloth.data[1] > 0.80, "cloth-dominant pixel should stay cloth: s={}, c={}", skin.data[1], cloth.data[1]);
     }
 }
