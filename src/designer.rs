@@ -113,12 +113,19 @@ pub fn audit_recipe_for_prompt(recipe: &Recipe, prompt: &str) -> Vec<String> {
 
     if let Some(eyes) = recipe.regions.get("eyes")
         && (p.contains("blue eye") || p.contains("cool eye"))
-        && eyes.tint_shift.abs() > 5.0
     {
-        warnings.push(format!(
-            "regions.eyes.tint_shift={:.1} shifts green/magenta instead of blue; use negative temp_shift_k",
-            eyes.tint_shift
-        ));
+        if eyes.tint_shift.abs() > 5.0 {
+            warnings.push(format!(
+                "regions.eyes.tint_shift={:.1} shifts green/magenta instead of blue; use negative temp_shift_k or target_color",
+                eyes.tint_shift
+            ));
+        }
+        if eyes.hue_shift.abs() > 5.0 {
+            warnings.push(format!(
+                "regions.eyes.hue_shift={:+.1} rotates brown/hazel eyes toward red/yellow instead of blue! Omit hue_shift and use target_color (e.g. \"#2f7ee8\") or negative temp_shift_k",
+                eyes.hue_shift
+            ));
+        }
     }
 
     if let Some(lips) = recipe.regions.get("lips")

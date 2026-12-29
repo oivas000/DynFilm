@@ -850,7 +850,7 @@ fn resolve_single_mask(
             Some(GrayMap::new(w, h, data))
         }
         "eyes" => raw.get("eyes").map(|m| {
-            let data = m.data.iter().map(|&v| smoothstep(0.28, 0.65, v)).collect();
+            let data = m.data.iter().map(|&v| smoothstep(0.22, 0.55, v)).collect();
             GrayMap::new(w, h, data)
         }),
         "eyebrows" => raw.get("eyebrows").map(|m| {
@@ -1081,6 +1081,35 @@ pub fn apply_region_adjustments(
         } else {
             None
         };
+        let is_eyes_target = key == "eyes" && target_srgb.is_some();
+        // When tinting `eyes` with `target_color`, measure the eye's own bright reference
+        // (p90 luma) so the white sclera stays white while irises/pupils pick up the target hue.
+        let eye_p90_luma = if is_eyes_target {
+            let mut lumas: Vec<f32> = Vec::new();
+            let stride = (img.data.len() / 50_000).max(1);
+            let iw = if w > 1 { 1.0 / (w - 1) as f32 } else { 0.0 };
+            let ih = if h > 1 { 1.0 / (h - 1) as f32 } else { 0.0 };
+            for i in (0..img.data.len()).step_by(stride) {
+                let u = (i % w) as f32 * iw;
+                let v = (i / w) as f32 * ih;
+                if eff_map.sample_bilinear(u, v) > 0.35 {
+                    let c = img.data[i];
+                    lumas.push(rgb_luma(
+                        linear_to_srgb(c[0]),
+                        linear_to_srgb(c[1]),
+                        linear_to_srgb(c[2]),
+                    ));
+                }
+            }
+            if lumas.len() >= 4 {
+                lumas.sort_by(|a, b| a.total_cmp(b));
+                lumas[(lumas.len() * 9) / 10]
+            } else {
+                0.70
+            }
+        } else {
+            1.0
+        };
 
         let inv_w = if w > 1 { 1.0 / (w - 1) as f32 } else { 0.0 };
         let inv_h = if h > 1 { 1.0 / (h - 1) as f32 } else { 0.0 };
@@ -1106,14 +1135,15 @@ pub fn apply_region_adjustments(
             if rule.whiten > 1e-4 {
                 let w_s = rule.whiten;
                 let l = rgb_luma(r, g, b);
-                let desat = (w_s * 0.52).clamp(0.0, 0.75);
+                // Strongly reduce yellow/warm chroma (even after global/subject saturation boosts).
+                let desat = (w_s * 0.88).clamp(0.0, 0.95);
                 r = r * (1.0 - desat) + l * desat;
                 g = g * (1.0 - desat) + l * desat;
                 b = b * (1.0 - desat) + l * desat;
-                // Trim subtle yellow bias and lift gently in linear light
-                r *= 1.0 + w_s * 0.12;
-                g *= 1.0 + w_s * 0.15;
-                b *= 1.0 + w_s * 0.28;
+                // Neutralize residual yellow cast and gently brighten in linear light.
+                r *= 1.0 + w_s * 0.04;
+                g *= 1.0 + w_s * 0.08;
+                b *= 1.0 + w_s * 0.30;
             }
 
             // Dehaze (gentle black-floor tightening)
@@ -1166,10 +1196,24 @@ pub fn apply_region_adjustments(
 
             // Optional absolute target color (luminance-preserving Color blend mode)
             if let Some([tr, tg, tb]) = target_srgb {
-                let cb = rule.color_blend.clamp(0.0, 1.0);
+                let mut cb = rule.color_blend.clamp(0.0, 1.0);
                 let rs = linear_to_srgb(r.clamp(0.0, 1.0));
                 let gs = linear_to_srgb(g.clamp(0.0, 1.0));
                 let bs = linear_to_srgb(b.clamp(0.0, 1.0));
+                if is_eyes_target {
+                    // Protect bright, low-saturation sclera (whites of the eyes) so only
+                    // irises/pupils receive the target eye color.
+                    let pl = rgb_luma(rs, gs, bs);
+                    let max_c = rs.max(gs).max(bs);
+                    let sat = if max_c > 1e-4 {
+                        (max_c - rs.min(gs).min(bs)) / max_c
+                    } else {
+                        0.0
+                    };
+                    let rel_l = pl / eye_p90_luma.max(0.22);
+                    let sclera_w = smoothstep(0.42, 0.68, rel_l) * (1.0 - smoothstep(0.42, 0.65, sat));
+                    cb *= 1.0 - sclera_w;
+                }
                 let [cr, cg, cb_col] = blend_color_preserve_luma([rs, gs, bs], [tr, tg, tb]);
                 r = crate::analyze::srgb_to_linear(rs * (1.0 - cb) + cr * cb);
                 g = crate::analyze::srgb_to_linear(gs * (1.0 - cb) + cg * cb);
@@ -1460,5 +1504,68 @@ mod tests {
         let cloth = resolve_single_mask("clothing", &img, None, None, &raw).unwrap();
         assert!(skin.data[0] > 0.95 && cloth.data[0] < 0.05, "skin-dominant edge should stay skin: s={}, c={}", skin.data[0], cloth.data[0]);
         assert!(skin.data[1] < 0.05 && cloth.data[1] > 0.80, "cloth-dominant pixel should stay cloth: s={}, c={}", skin.data[1], cloth.data[1]);
+    }
+
+    #[test]
+    fn whiten_strongly_neutralizes_yellow_teeth() {
+        let mut img = F32Image {
+            width: 1,
+            height: 1,
+            data: vec![[0.93, 0.55, 0.16]], // strong warm/yellow teeth in linear RGB
+        };
+        let mut masks = BTreeMap::new();
+        masks.insert("teeth".to_string(), GrayMap::new(1, 1, vec![1.0]));
+        let mut rules = BTreeMap::new();
+        rules.insert(
+            "teeth".to_string(),
+            RegionRule {
+                whiten: 0.85,
+                ..Default::default()
+            },
+        );
+        apply_region_adjustments(&mut img, &rules, &masks);
+        let [r, _g, b] = img.data[0];
+        assert!(
+            (r - b).abs() < 0.12,
+            "expected yellow teeth to neutralize cleanly, got r={r:.3}, b={b:.3}"
+        );
+    }
+
+    #[test]
+    fn eyes_target_color_tints_iris_without_dyeing_white_sclera() {
+        // 4 pixels: 2 dark brown iris pixels, 2 bright neutral sclera pixels
+        let iris_lin = [
+            crate::analyze::srgb_to_linear(0.18),
+            crate::analyze::srgb_to_linear(0.12),
+            crate::analyze::srgb_to_linear(0.08),
+        ];
+        let sclera_lin = [
+            crate::analyze::srgb_to_linear(0.75),
+            crate::analyze::srgb_to_linear(0.72),
+            crate::analyze::srgb_to_linear(0.71),
+        ];
+        let mut img = F32Image {
+            width: 4,
+            height: 1,
+            data: vec![iris_lin, iris_lin, sclera_lin, sclera_lin],
+        };
+        let mut masks = BTreeMap::new();
+        masks.insert("eyes".to_string(), GrayMap::new(4, 1, vec![1.0, 1.0, 1.0, 1.0]));
+        let mut rules = BTreeMap::new();
+        rules.insert(
+            "eyes".to_string(),
+            RegionRule {
+                target_color: Some("#2f7ee8".to_string()),
+                color_blend: 0.85,
+                ..Default::default()
+            },
+        );
+        apply_region_adjustments(&mut img, &rules, &masks);
+        // Iris should now be clearly blue-dominant (B > R).
+        assert!(img.data[0][2] > img.data[0][0], "iris should turn blue: {:?}", img.data[0]);
+        // Sclera should remain neutral white (B - R small).
+        let sr = linear_to_srgb(img.data[2][0]);
+        let sb = linear_to_srgb(img.data[2][2]);
+        assert!((sb - sr).abs() < 0.08, "sclera must stay white, got r={sr:.3}, b={sb:.3}");
     }
 }
